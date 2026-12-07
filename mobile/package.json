@@ -1,0 +1,58 @@
+{
+	"name": "musicx-mobile",
+	"version": "1.0.0",
+	"main": "expo/AppEntry.js",
+	"scripts": {
+		"start": "expo start",
+		"android": "expo start --android",
+		"ios": "expo start --ios",
+		"web": "expo start --web",
+		"build:web": "expo export --platform web"
+	},
+	"dependencies": {
+		"@expo-google-fonts/google-sans-flex": "^0.4.3",
+		"@react-native-async-storage/async-storage": "2.2.0",
+		"@react-native-community/netinfo": "12.0.1",
+		"expo": "~56.0.12",
+		"expo-asset": "~56.0.25",
+		"expo-audio": "~56.0.12",
+		"expo-blur": "~56.0.4",
+		"expo-file-system": "~56.0.8",
+		"expo-font": "^56.0.7",
+		"expo-image": "~56.0.13",
+		"expo-splash-screen": "~56.0.10",
+		"expo-status-bar": "~56.0.4",
+		"expo-video": "~56.1.4",
+		"react": "19.2.3",
+		"react-dom": "19.2.3",
+		"react-native": "0.85.3",
+		"react-native-safe-area-context": "~5.7.0",
+		"react-native-svg": "15.15.4",
+		"react-native-web": "~0.21.0"
+	},
+	"devDependencies": {
+		"@babel/core": "^7.29.7",
+		"@types/react": "~19.2.17",
+		"expo-doctor": "1.19.10",
+		"typescript": "^6.0.3"
+	},
+	"expo": {
+		"install": {
+			"exclude": [
+				"react",
+				"react-dom"
+			]
+		},
+		"doctor": {
+			"reactNativeDirectoryCheck": {
+				"enabled": false
+			}
+		}
+	},
+	"overrides": {
+		"uuid": "^11.1.1",
+		"react": "19.2.3",
+		"react-dom": "19.2.3"
+	},
+	"private": true
+}

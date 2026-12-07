@@ -1,0 +1,71 @@
+services:
+  android-builder:
+    build:
+      context: .
+      dockerfile: Dockerfile.build
+    container_name: musicx_android_builder
+    network_mode: host
+    volumes:
+      - .:/app
+      - ~/.eas-credentials:/root/.eas-credentials
+      - npm-cache:/root/.npm-cache
+      - build-tmp:/tmp
+    environment:
+      EAS_NO_VCS: "1"
+      EAS_BUILD_NO_EXPO_GO_WARNING: "1"
+      EXPO_TOKEN: ${EXPO_TOKEN}
+      npm_config_cache: /root/.npm-cache
+      GRADLE_USER_HOME: /tmp/gradle-home
+    working_dir: /app/mobile
+    command:
+      - /bin/bash
+      - -c
+      - |
+        set -euo pipefail
+
+        mkdir -p "$${GRADLE_USER_HOME}"
+        printf 'org.gradle.jvmargs=-Xmx4g -XX:MaxMetaspaceSize=2g\n' > "$${GRADLE_USER_HOME}/gradle.properties"
+
+        if [ -z "${EXPO_TOKEN:-}" ]; then
+          echo "ERRO: EXPO_TOKEN nao definido."
+          exit 1
+        fi
+
+        npm install --legacy-peer-deps
+        npm install --package-lock-only --workspaces=false --legacy-peer-deps
+
+        echo "Verificando autenticacao EAS..."
+        eas whoami || { echo "ERRO: EXPO_TOKEN invalido ou expirado."; exit 1; }
+
+        if ! grep -q '"projectId"' app.json; then
+          echo "Inicializando projeto EAS para MusicX..."
+          eas init --force --non-interactive
+        fi
+
+        TMP_APK="/app/build.tmp.apk"
+        rm -f "$${TMP_APK}"
+
+        expect -c "
+          set timeout -1
+          spawn eas build --platform android --profile production --local --output \"$${TMP_APK}\"
+          expect {
+            -re \"Generate a new Android Keystore\" { send \"\r\"; exp_continue }
+            -re \"Would you like to\" { send \"\r\"; exp_continue }
+            eof
+          }
+          lassign [wait] pid spawnid os_error_flag value
+          exit \$$value
+        "
+
+        FINAL_APK="/app/musicx_$(date +%Y%m%d).apk"
+        if [ ! -f "$${TMP_APK}" ]; then
+          echo "ERRO: build nao gerou o APK em $${TMP_APK}."
+          exit 1
+        fi
+        mv -f "$${TMP_APK}" "$${FINAL_APK}"
+        rm -f /app/mobile/package-lock.json
+        echo "APK gerado: $${FINAL_APK}"
+
+volumes:
+  npm-cache:
+  build-tmp:

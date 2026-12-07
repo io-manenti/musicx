@@ -1,0 +1,66 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>MusicX - Offline</title>
+  <meta name="theme-color" content="#7B1FA2" />
+  <style>
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Google Sans Flex', system-ui, sans-serif;
+      background: radial-gradient(circle at 30% 20%, #2E1249 0%, #12071F 70%);
+      color: #F3E5F5;
+      text-align: center;
+      padding: 24px;
+    }
+    .icon-circle {
+      width: 84px;
+      height: 84px;
+      border-radius: 50%;
+      background: #7B1FA2;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      color: #FFFFFF;
+      margin-bottom: 20px;
+    }
+    h1 { color: #FFFFFF; font-weight: 700; margin-bottom: 8px; }
+    p { max-width: 420px; line-height: 1.6; color: #CE93D8; }
+    button {
+      margin-top: 24px;
+      height: 48px;
+      padding: 0 28px;
+      border: none;
+      border-radius: 9999px;
+      background: linear-gradient(135deg, #7B1FA2, #9C27B0);
+      color: #FFFFFF;
+      font-size: 15px;
+      font-weight: 600;
+      cursor: pointer;
+      box-shadow: 0 6px 20px rgba(123, 31, 162, 0.45);
+    }
+  </style>
+</head>
+<body>
+  <div class="icon-circle">
+    <svg viewBox="0 0 24 24" width="42" height="42" fill="none" aria-hidden="true">
+      <path d="M9 17.5V6.5L18.5 4.5V15.5" stroke="#FFFFFF" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+      <path d="M9 9.5L18.5 7.5" stroke="#FFFFFF" stroke-width="2.2" stroke-linecap="round"/>
+      <circle cx="6.5" cy="17.5" r="2.4" fill="#FFFFFF"/>
+      <circle cx="16" cy="15.5" r="2.4" fill="#FFFFFF"/>
+    </svg>
+  </div>
+  <h1>MusicX is Offline</h1>
+  <p>
+    Unable to reach the MusicX streaming server. Reconnect to resume cloud sync,
+    or use the Android app for 100% offline local memory playback.
+  </p>
+  <button type="button" onclick="location.reload()">Try Again</button>
+</body>
+</html>

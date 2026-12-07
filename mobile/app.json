@@ -1,0 +1,80 @@
+{
+	"expo": {
+		"name": "MusicX",
+		"slug": "musicx",
+		"owner": "iomanenti",
+		"version": "1.0.0",
+		"orientation": "portrait",
+		"icon": "./assets/icon.png",
+		"userInterfaceStyle": "automatic",
+		"plugins": [
+			[
+				"expo-splash-screen",
+				{
+					"image": "./assets/splash.png",
+					"imageWidth": 200,
+					"resizeMode": "contain",
+					"backgroundColor": "#12071F"
+				}
+			],
+			[
+				"expo-audio",
+				{
+					"recordAudioAndroid": false,
+					"enableBackgroundPlayback": true
+				}
+			],
+			"expo-video",
+			"expo-image"
+		],
+		"assetBundlePatterns": ["**/*"],
+		"ios": {
+			"supportsTablet": true,
+			"bundleIdentifier": "com.musicx.app",
+			"infoPlist": {
+				"UIBackgroundModes": ["audio"]
+			}
+		},
+		"android": {
+			"adaptiveIcon": {
+				"foregroundImage": "./assets/adaptive-icon.png",
+				"backgroundColor": "#7B1FA2",
+				"monochromeImage": "./assets/monochrome-icon.png"
+			},
+			"package": "com.musicx.app",
+			"permissions": [
+				"android.permission.INTERNET",
+				"android.permission.ACCESS_NETWORK_STATE",
+				"android.permission.FOREGROUND_SERVICE",
+				"android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK",
+				"android.permission.WAKE_LOCK",
+				"android.permission.POST_NOTIFICATIONS"
+			],
+			"blockedPermissions": [
+				"android.permission.RECORD_AUDIO",
+				"android.permission.READ_EXTERNAL_STORAGE",
+				"android.permission.WRITE_EXTERNAL_STORAGE",
+				"android.permission.READ_MEDIA_AUDIO",
+				"android.permission.READ_MEDIA_VIDEO",
+				"android.permission.READ_MEDIA_IMAGES"
+			]
+		},
+		"web": {
+			"favicon": "./assets/favicon.png",
+			"name": "MusicX - Hi-Res Music, M4B Audiobook & Video Player",
+			"shortName": "MusicX",
+			"lang": "en",
+			"themeColor": "#7B1FA2",
+			"backgroundColor": "#12071F",
+			"display": "standalone",
+			"startUrl": "/",
+			"scope": "/",
+			"description": "Material Design 3 Hi-Res music, M4B audiobook, and video player."
+		},
+		"extra": {
+			"eas": {
+				"projectId": "2247d16f-d2dd-4849-af19-e66b413ba7de"
+			}
+		}
+	}
+}

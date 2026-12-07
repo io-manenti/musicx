@@ -1,0 +1,31 @@
+{
+	"name": "musicx",
+	"version": "1.0.0",
+	"description": "Material Design 3 purple music, audiobook (M4B), and video player for Web and Android",
+	"private": true,
+	"workspaces": [
+		"server",
+		"mobile"
+	],
+	"scripts": {
+		"start": "cd server && npm start",
+		"start:mobile": "cd mobile && npm start",
+		"start:web": "cd mobile && npm run web",
+		"build:web": "cd mobile && npm run build:web && rm -rf ../server/web && cp -r dist ../server/web",
+		"build:android": "cd mobile && npm run build:android",
+		"dev": "concurrently \"npm start\" \"cd mobile && npm start -- --web\"",
+		"docker:build": "docker-compose build",
+		"docker:up": "docker-compose up -d",
+		"docker:down": "docker-compose down",
+		"install:all": "npm install && cd server && npm install && cd ../mobile && npm install"
+	},
+	"devDependencies": {
+		"@biomejs/biome": "2.5.0",
+		"concurrently": "^10.0.3"
+	},
+	"overrides": {
+		"uuid": "^11.1.1",
+		"react": "19.2.3",
+		"react-dom": "19.2.3"
+	}
+}

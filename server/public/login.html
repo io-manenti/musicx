@@ -1,0 +1,66 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>MusicX — Sign In</title>
+    <link rel="manifest" href="/manifest.json" />
+    <meta name="theme-color" content="#7B1FA2" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="MusicX" />
+    <link rel="apple-touch-icon" href="/icons/apple-touch-icon.png" />
+    <link rel="icon" type="image/png" sizes="32x32" href="/icons/favicon-32.png" />
+    <link rel="icon" type="image/png" sizes="16x16" href="/icons/favicon-16.png" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=Google+Sans+Flex:opsz,wght@6..144,400..700&display=swap" rel="stylesheet" />
+    <link rel="stylesheet" href="styles.css">
+</head>
+<body class="login-body">
+    <div class="login-ambient-orb orb-purple"></div>
+    <div class="login-ambient-orb orb-emerald"></div>
+    <div class="login-container">
+        <div class="brand-logo-circle">
+            <svg viewBox="0 0 100 100" width="52" height="52" aria-hidden="true">
+                <circle cx="50" cy="50" r="46" fill="#7B1FA2" />
+                <path d="M38 28 L72 21 L72 31 L38 38 Z" fill="#FFFFFF" />
+                <rect x="38" y="28" width="5" height="39" rx="2" fill="#FFFFFF" />
+                <rect x="67" y="21" width="5" height="39" rx="2" fill="#FFFFFF" />
+                <ellipse cx="33" cy="68" rx="9" ry="6.8" transform="rotate(-18 33 68)" fill="#FFFFFF" />
+                <ellipse cx="62" cy="61" rx="9" ry="6.8" transform="rotate(-18 62 61)" fill="#FFFFFF" />
+            </svg>
+        </div>
+        <h1>MusicX</h1>
+        <p class="login-subtitle">Hi-Res Music, M4B Audiobook &amp; 4K Video Player</p>
+        <div class="login-badges">
+            <span class="badge-pill badge-purple">LOSSLESS 24-BIT</span>
+            <span class="badge-pill badge-emerald">M4B AUDIOBOOKS</span>
+            <span class="badge-pill badge-purple">4K HDR VIDEO</span>
+        </div>
+        <form id="loginForm">
+            <div class="form-group">
+                <label for="username">Username</label>
+                <input type="text" id="username" name="username" placeholder="iomanenti" required autocomplete="username">
+            </div>
+            <div class="form-group">
+                <label for="password">Password</label>
+                <input type="password" id="password" name="password" placeholder="Enter your password" required autocomplete="current-password">
+            </div>
+            <button type="submit" class="btn-login-submit">Continue to MusicX</button>
+        </form>
+        <div id="errorMessage" class="error-message"></div>
+    </div>
+    <script src="login.js"></script>
+    <script>
+      if ('serviceWorker' in navigator) {
+        window.addEventListener('load', () => {
+          navigator.serviceWorker.register('/sw.js').catch((err) => {
+            console.error('SW registration failed:', err);
+          });
+        });
+      }
+    </script>
+</body>
+</html>

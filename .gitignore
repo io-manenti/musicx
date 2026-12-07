@@ -1,0 +1,20 @@
+
+# Added before GitHub migration
+# Secrets & sensitive files
+.env
+.env.*
+!.env.example
+.agent_env
+cookies.txt
+.sesskey
+*.keystore
+*.jks
+
+# Heavy builds & dependencies
+*.apk
+node_modules/
+.venv/
+__pycache__/
+
+# Local media library (11GB)
+media/

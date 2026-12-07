@@ -1,0 +1,49 @@
+{
+	"name": "MusicX - Hi-Res Music, M4B Audiobook & Video Player",
+	"short_name": "MusicX",
+	"description": "Hi-Res Music, M4B Audiobook & 4K Video Player in Purple (#7B1FA2) and Emerald (#00E676).",
+	"lang": "en",
+	"dir": "ltr",
+	"start_url": "/",
+	"scope": "/",
+	"display": "standalone",
+	"orientation": "any",
+	"background_color": "#12071F",
+	"theme_color": "#7B1FA2",
+	"icons": [
+		{
+			"src": "/icons/icon-192.png",
+			"sizes": "192x192",
+			"type": "image/png",
+			"purpose": "any"
+		},
+		{
+			"src": "/icons/icon-512.png",
+			"sizes": "512x512",
+			"type": "image/png",
+			"purpose": "any"
+		},
+		{
+			"src": "/icons/icon-maskable-512.png",
+			"sizes": "512x512",
+			"type": "image/png",
+			"purpose": "maskable"
+		}
+	],
+	"shortcuts": [
+		{
+			"name": "Listen Now",
+			"short_name": "Listen",
+			"description": "Open MusicX Now Playing",
+			"url": "/?tab=listen",
+			"icons": [{ "src": "/icons/icon-192.png", "sizes": "192x192" }]
+		},
+		{
+			"name": "M4B Audiobooks",
+			"short_name": "Audiobooks",
+			"description": "Resume M4B Audiobooks",
+			"url": "/?tab=audiobooks",
+			"icons": [{ "src": "/icons/icon-192.png", "sizes": "192x192" }]
+		}
+	]
+}
