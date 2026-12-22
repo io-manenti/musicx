@@ -18,6 +18,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
 	ActivityIndicator,
 	Alert,
+	Animated,
+	AppState,
 	Modal,
 	Pressable,
 	ScrollView,
@@ -40,12 +42,19 @@ import Svg, {
 	SvgXml,
 } from "react-native-svg";
 import {
+	cancelAllDownloads,
+	cancelDownload,
+	cancelDownloads,
 	enqueueDownloads,
+	formatBytesShort,
+	getDownloadSummary,
 	groupDownloadState,
 	loadDownloads,
 	removeAllDownloads,
 	removeDownload,
+	retryFailedDownloads,
 	subscribeDownloads,
+	trackDownloadState,
 } from "./lib/downloads";
 import { GlassPill, GlassSurface } from "./lib/glass";
 import {
@@ -53,28 +62,52 @@ import {
 	IconAudiobooks,
 	IconChevronDown,
 	IconChevronUp,
+	IconClose,
 	IconDownload,
 	IconDownloadProgress,
+	IconEdit,
 	IconFolder,
 	IconHeart,
 	IconLock,
+	IconLyrics,
 	IconMusics,
 	IconNext,
 	IconOptions,
 	IconPause,
 	IconPlay,
+	IconPlaylist,
+	IconPlaylistAdd,
+	IconPlus,
 	IconPrev,
 	IconSearch,
+	IconTrash,
 	IconVideos,
 } from "./lib/icons";
 import { sortAlbumTracks } from "./lib/metadata";
-import { IS_NATIVE } from "./lib/platform";
+import {
+	DEFAULT_PERMISSION_STATUS,
+	getBackgroundPermissionsStatus,
+	hasDismissedBackgroundPrompt,
+	openAppNotificationSettings,
+	openBackgroundAppSettings,
+	requestAllBackgroundPermissions,
+	requestBatteryOptimizationExemption,
+	requestNotificationPermission,
+	setBackgroundPromptDismissed,
+} from "./lib/permissions";
+import { IS_ANDROID, IS_NATIVE } from "./lib/platform";
 import {
 	absoluteUrl,
+	addTracksToPlaylistRemote,
 	authHeaders,
+	createPlaylistRemote,
 	DEFAULT_SERVER_URL,
+	deletePlaylistRemote,
 	fetchLibrary,
 	fetchListeningStats,
+	fetchLyrics,
+	fetchLyricsDbRemote,
+	fetchPlaylists,
 	flushPendingListenEvents,
 	getServerUrl,
 	isLoggedIn,
@@ -85,18 +118,32 @@ import {
 	login,
 	logout,
 	recordListenEventRemote,
+	removeTrackFromPlaylistRemote,
+	saveLyricsRemote,
 	saveProgressRemote,
 	streamUrl,
 	unlockVideoFolder,
+	updatePlaylistRemote,
 } from "./lib/server";
 import {
+	clearPendingLyricsSync,
 	DEFAULT_SETTINGS,
+	loadCachedLyrics,
+	loadCachedPlaylists,
+	loadLocalLyricsDb,
+	loadPendingLyricsSync,
 	loadProgressMap,
 	loadSettings,
+	mergeServerLyricsIntoLocalDb,
+	queueLyricsForServerSync,
+	saveCachedLyrics,
+	saveCachedPlaylists,
+	saveLyricsToLocalDb,
 	saveSettings,
 	saveTrackProgress,
 } from "./lib/storage";
 import { FONT, useTheme } from "./lib/theme";
+import { setPlaybackKeepAlive } from "./modules/musicx-background";
 
 SplashScreen.preventAutoHideAsync().catch(() => {});
 
@@ -222,19 +269,24 @@ function FillCover({ uri }) {
 	);
 }
 
-// Small download control. Disappears entirely once everything is downloaded.
-function DownloadButton({ state, onPress, color }) {
+// Small download control: tap to download/retry, or tap progress ring to cancel.
+function DownloadButton({ state, onPress, color, errorColor = "#F2B8B5" }) {
 	if (state.status === "done") return null;
+	const inProgress =
+		state.status === "downloading" || state.status === "queued";
 	return (
 		<Pressable onPress={onPress} hitSlop={10} style={styles.downloadBtn}>
-			{state.status === "downloading" ? (
+			{inProgress ? (
 				<IconDownloadProgress
 					size={22}
 					color={color}
-					progress={state.progress}
+					progress={state.status === "queued" ? 0.04 : state.progress}
 				/>
 			) : (
-				<IconDownload size={22} color={color} />
+				<IconDownload
+					size={22}
+					color={state.status === "error" ? errorColor : color}
+				/>
 			)}
 		</Pressable>
 	);
@@ -267,6 +319,134 @@ function NowPlayingGradient() {
 			</Defs>
 			<Rect x="0" y="0" width="100" height="100" fill="url(#npGlow)" />
 		</Svg>
+	);
+}
+
+// 2x2 Mosaic Collage or Single Artwork for a Playlist
+function PlaylistCover({ tracks = [], size = 56, borderRadius = 14, t }) {
+	const uniqueCovers = [];
+	const seen = new Set();
+	for (const tr of tracks) {
+		if (tr?.coverUri && !seen.has(tr.coverUri)) {
+			seen.add(tr.coverUri);
+			uniqueCovers.push(tr.coverUri);
+			if (uniqueCovers.length === 4) break;
+		}
+	}
+	if (uniqueCovers.length === 0) {
+		return (
+			<View
+				style={{
+					width: size,
+					height: size,
+					borderRadius,
+					backgroundColor: "#4A148C",
+					alignItems: "center",
+					justifyContent: "center",
+				}}
+			>
+				<IconPlaylist size={Math.round(size * 0.46)} color="#00E676" />
+			</View>
+		);
+	}
+	if (uniqueCovers.length < 4) {
+		return (
+			<CoverImage
+				uri={uniqueCovers[0]}
+				size={size}
+				borderRadius={borderRadius}
+				t={t}
+			/>
+		);
+	}
+	const half = Math.floor(size / 2);
+	return (
+		<View
+			style={{
+				width: size,
+				height: size,
+				borderRadius,
+				overflow: "hidden",
+				flexDirection: "row",
+				flexWrap: "wrap",
+				backgroundColor: t.colors.surfaceContainerHigh,
+			}}
+		>
+			{uniqueCovers.map((uri) => (
+				<View
+					key={uri}
+					style={{ width: half, height: half, overflow: "hidden" }}
+				>
+					<CoverImage uri={uri} size={half} borderRadius={0} t={t} />
+				</View>
+			))}
+		</View>
+	);
+}
+
+// Apple Music-style pulsing three-dot instrumental indicator
+function InstrumentalDots() {
+	const dot1 = useRef(new Animated.Value(0.3)).current;
+	const dot2 = useRef(new Animated.Value(0.3)).current;
+	const dot3 = useRef(new Animated.Value(0.3)).current;
+
+	useEffect(() => {
+		const pulse = (val, delay) =>
+			Animated.loop(
+				Animated.sequence([
+					Animated.delay(delay),
+					Animated.timing(val, {
+						toValue: 1,
+						duration: 520,
+						useNativeDriver: true,
+					}),
+					Animated.timing(val, {
+						toValue: 0.28,
+						duration: 520,
+						useNativeDriver: true,
+					}),
+					Animated.delay(Math.max(0, 480 - delay)),
+				]),
+			);
+		const a1 = pulse(dot1, 0);
+		const a2 = pulse(dot2, 200);
+		const a3 = pulse(dot3, 400);
+		a1.start();
+		a2.start();
+		a3.start();
+		return () => {
+			a1.stop();
+			a2.stop();
+			a3.stop();
+		};
+	}, [dot1, dot2, dot3]);
+
+	return (
+		<View style={styles.lyricsDotsRow}>
+			{[
+				{ id: "d1", anim: dot1 },
+				{ id: "d2", anim: dot2 },
+				{ id: "d3", anim: dot3 },
+			].map(({ id, anim }) => (
+				<Animated.View
+					key={id}
+					style={[
+						styles.lyricsDot,
+						{
+							opacity: anim,
+							transform: [
+								{
+									scale: anim.interpolate({
+										inputRange: [0.28, 1],
+										outputRange: [0.85, 1.15],
+									}),
+								},
+							],
+						},
+					]}
+				/>
+			))}
+		</View>
 	);
 }
 
@@ -316,10 +496,27 @@ function MusicXApp() {
 	const [libraryStatus, setLibraryStatus] = useState("idle"); // idle | loading | ready | error
 	const [isOnline, setIsOnline] = useState(true);
 	const [downloadState, setDownloadState] = useState({ index: {}, active: {} });
+	const [bgPermissions, setBgPermissions] = useState(DEFAULT_PERMISSION_STATUS);
+	const [bgPermModalOpen, setBgPermModalOpen] = useState(false);
+	const [selectMode, setSelectMode] = useState(false);
+	const [selectedAlbumKeys, setSelectedAlbumKeys] = useState([]);
+	const [selectedTrackIds, setSelectedTrackIds] = useState([]);
 	const isOnlineRef = useRef(true);
 	const glassTargetRef = useRef(null);
 	const loadedTrackIdRef = useRef(null);
 	const gaplessAdvancedTrackIdRef = useRef(null);
+	const lockScreenStateRef = useRef({ active: false, isBook: false });
+	const audioModeReadyRef = useRef(false);
+	const playbackKeepAliveTimerRef = useRef(null);
+	const streamRetryRef = useRef({ trackId: null, attempts: 0 });
+	const currentTrackRef = useRef(null);
+	const playQueueRef = useRef([]);
+	const tracksRef = useRef([]);
+	const settingsRef = useRef(DEFAULT_SETTINGS);
+	const downloadIndexRef = useRef({});
+	const playNextTrackRef = useRef(null);
+	const flushMobileListenStatsRef = useRef(null);
+	const selectAndPlayTrackRef = useRef(null);
 
 	// Protected video folder ("generali", PIN 8246)
 	const [openVideoFolder, setOpenVideoFolder] = useState(null);
@@ -353,16 +550,110 @@ function MusicXApp() {
 	const [playbackRate, setPlaybackRate] = useState(1.0);
 	const [scrubberWidth, setScrubberWidth] = useState(280);
 
-	useEffect(() => {
-		setAudioModeAsync({
-			playsInSilentMode: true,
-			shouldPlayInBackground: true,
-			interruptionMode: "doNotMix",
-		}).catch(() => {});
+	// Playlists state (offline-first cached + server synced)
+	const [playlists, setPlaylists] = useState([]);
+	const [musicsSubTab, setMusicsSubTab] = useState("songs"); // "songs" | "playlists"
+	const [openPlaylistId, setOpenPlaylistId] = useState(null);
+	const [playlistModal, setPlaylistModal] = useState({
+		open: false,
+		mode: "create", // "create" | "edit" | "addSongs"
+		targetId: null,
+		name: "",
+		selectedIds: [],
+		search: "",
+		busy: false,
+	});
+	const [addToPlaylistTrack, setAddToPlaylistTrack] = useState(null);
+
+	// Apple Music-style Lyrics state
+	const [lyricsMode, setLyricsMode] = useState(false);
+	const [lyricsState, setLyricsState] = useState({
+		status: "idle", // "idle" | "loading" | "ready" | "error"
+		trackId: null,
+		data: null,
+	});
+	const lyricsCacheRef = useRef({});
+	const lyricsScrollRef = useRef(null);
+	const lyricsLineOffsetsRef = useRef({});
+	const lyricsViewportHeightRef = useRef(360);
+	const lyricsUserScrollingRef = useRef(false);
+	const lyricsScrollResumeTimerRef = useRef(null);
+	const lastScrolledLyricRef = useRef(-1);
+
+	const ensureAudioMode = useCallback(async () => {
+		try {
+			await setAudioModeAsync({
+				playsInSilentMode: true,
+				shouldPlayInBackground: true,
+				interruptionMode: "doNotMix",
+			});
+			audioModeReadyRef.current = true;
+		} catch {}
 	}, []);
 
-	// Update interval 100ms for tight 0ms gapless end-of-track transition
-	const audioPlayer = useAudioPlayer(null, { updateInterval: 100 });
+	const refreshBgPermissions = useCallback(async () => {
+		if (!IS_ANDROID) return DEFAULT_PERMISSION_STATUS;
+		const status = await getBackgroundPermissionsStatus();
+		setBgPermissions(status);
+		return status;
+	}, []);
+
+	const handleRequestAllBgPermissions = useCallback(async () => {
+		if (!IS_ANDROID) return;
+		const status = await requestAllBackgroundPermissions();
+		setBgPermissions(status);
+		if (status.allGranted) {
+			setBgPermModalOpen(false);
+		}
+	}, []);
+
+	useEffect(() => {
+		ensureAudioMode();
+		getFallbackArtworkUri().catch(() => {});
+
+		if (!IS_ANDROID) return undefined;
+
+		let active = true;
+		(async () => {
+			// Prompt POST_NOTIFICATIONS right away on Android 13+ so foreground playback & download notifications work
+			const initial = await getBackgroundPermissionsStatus();
+			if (!active) return;
+			if (!initial.notificationsGranted) {
+				await requestNotificationPermission();
+			}
+			const updated = await getBackgroundPermissionsStatus();
+			if (!active) return;
+			setBgPermissions(updated);
+			if (!updated.allGranted) {
+				const dismissed = await hasDismissedBackgroundPrompt();
+				if (active && !dismissed) {
+					setBgPermModalOpen(true);
+				}
+			}
+		})();
+
+		const appStateSub = AppState.addEventListener("change", (nextState) => {
+			if (nextState === "active") {
+				ensureAudioMode();
+				getBackgroundPermissionsStatus().then((st) => {
+					setBgPermissions(st);
+					if (st.allGranted) setBgPermModalOpen(false);
+				});
+			}
+		});
+
+		return () => {
+			active = false;
+			appStateSub?.remove?.();
+		};
+	}, [ensureAudioMode]);
+
+	// Keep audio session active + generous forward buffer so background streaming never stalls
+	const audioPlayer = useAudioPlayer(null, {
+		updateInterval: 100,
+		keepAudioSessionActive: true,
+		preferredForwardBufferDuration: 60,
+	});
 	const audioStatus = useAudioPlayerStatus(audioPlayer);
 
 	const videoPlayer = useVideoPlayer(null, (player) => {
@@ -407,6 +698,42 @@ function MusicXApp() {
 	const durationSec = isVideoTrack
 		? videoStatus.duration || currentTrack?.durationSec || 0
 		: Number(audioStatus?.duration || currentTrack?.durationSec || 0);
+
+	// Keep refs synchronized for native background listeners (no stale closures when screen is off)
+	currentTrackRef.current = currentTrack;
+	playQueueRef.current = playQueue;
+	tracksRef.current = tracks;
+	settingsRef.current = settings;
+	downloadIndexRef.current = downloadState.index;
+
+	// Hold native CPU WakeLock + WifiLock while playing (with 12s grace window across track switches)
+	useEffect(() => {
+		if (!IS_ANDROID) return undefined;
+		if (playbackKeepAliveTimerRef.current) {
+			clearTimeout(playbackKeepAliveTimerRef.current);
+			playbackKeepAliveTimerRef.current = null;
+		}
+		if (isPlaying) {
+			setPlaybackKeepAlive(true);
+		} else {
+			playbackKeepAliveTimerRef.current = setTimeout(() => {
+				setPlaybackKeepAlive(false);
+				playbackKeepAliveTimerRef.current = null;
+			}, 12000);
+		}
+		return () => {
+			if (playbackKeepAliveTimerRef.current) {
+				clearTimeout(playbackKeepAliveTimerRef.current);
+				playbackKeepAliveTimerRef.current = null;
+			}
+		};
+	}, [isPlaying]);
+
+	useEffect(() => {
+		return () => {
+			if (IS_ANDROID) setPlaybackKeepAlive(false);
+		};
+	}, []);
 
 	// Downloaded tracks are playable offline; everything else streams from the server
 	const isTrackAvailable = useCallback(
@@ -466,6 +793,61 @@ function MusicXApp() {
 		return list.find((tr) => tr.mediaType === "music") || list[0] || null;
 	}, []);
 
+	const refreshPlaylistsFromServer = useCallback(async () => {
+		if (!isLoggedIn()) return;
+		try {
+			const remote = await fetchPlaylists();
+			setPlaylists((prev) => {
+				// Merge so locally created playlists (e.g., offline) are preserved until synced
+				const byId = new Map();
+				for (const pl of remote) {
+					if (pl?.id) byId.set(pl.id, pl);
+				}
+				for (const pl of prev) {
+					if (pl?.id?.startsWith("local_pl_") && !byId.has(pl.id)) {
+						byId.set(pl.id, pl);
+					}
+				}
+				const next = Array.from(byId.values()).sort(
+					(a, b) => (b.updatedAt || 0) - (a.updatedAt || 0),
+				);
+				saveCachedPlaylists(next).catch(() => {});
+				return next;
+			});
+		} catch {}
+	}, []);
+
+	const syncLyricsDb = useCallback(async () => {
+		if (!isLoggedIn() || !isOnlineRef.current) return;
+		try {
+			// 1. Push any locally-downloaded lyrics queued while offline/before server update
+			const pending = await loadPendingLyricsSync();
+			for (const [tid, lyr] of Object.entries(pending)) {
+				if (!lyr?.found) {
+					await clearPendingLyricsSync(tid);
+					continue;
+				}
+				try {
+					await saveLyricsRemote(tid, lyr);
+					await clearPendingLyricsSync(tid);
+				} catch {}
+			}
+
+			// 2. Pull full server lyrics DB and merge into local device DB
+			const serverMap = await fetchLyricsDbRemote();
+			const mergedLocal = await mergeServerLyricsIntoLocalDb(serverMap);
+			Object.assign(lyricsCacheRef.current, mergedLocal);
+
+			// 3. Push any local found lyrics missing from server DB
+			for (const [key, val] of Object.entries(mergedLocal)) {
+				if (!key || key.startsWith("meta::") || !val?.found) continue;
+				if (!serverMap[key]?.found) {
+					saveLyricsRemote(key, val).catch(() => {});
+				}
+			}
+		} catch {}
+	}, []);
+
 	const refreshLibrary = useCallback(async () => {
 		if (!isLoggedIn()) return;
 		setLibraryStatus("loading");
@@ -475,6 +857,8 @@ function MusicXApp() {
 			setTracks(merged);
 			setCurrentTrack((prev) => prev || pickInitialTrack(merged));
 			setLibraryStatus("ready");
+			refreshPlaylistsFromServer();
+			syncLyricsDb();
 		} catch (err) {
 			if (err?.status === 401) {
 				await logout();
@@ -484,7 +868,12 @@ function MusicXApp() {
 			}
 			setLibraryStatus("error");
 		}
-	}, [mergeLibrary, pickInitialTrack]);
+	}, [
+		mergeLibrary,
+		pickInitialTrack,
+		refreshPlaylistsFromServer,
+		syncLyricsDb,
+	]);
 
 	// Startup: cached library first (instant, works offline), then refresh from the server
 	useEffect(() => {
@@ -493,14 +882,28 @@ function MusicXApp() {
 		const unsubscribeDownloads = subscribeDownloads(setDownloadState);
 
 		(async () => {
-			const [{ serverUrl }, savedSettings, cached] = await Promise.all([
+			const [
+				{ serverUrl },
+				savedSettings,
+				cached,
+				cachedPlaylists,
+				cachedLyricsDb,
+			] = await Promise.all([
 				loadServerConfig(),
 				loadSettings(),
 				loadCachedLibrary(),
+				loadCachedPlaylists(),
+				loadLocalLyricsDb(),
 			]);
 			if (!mounted) return;
 			setSettings(savedSettings);
 			setServerUrlInput(serverUrl || DEFAULT_SERVER_URL);
+			if (Array.isArray(cachedPlaylists) && cachedPlaylists.length > 0) {
+				setPlaylists(cachedPlaylists);
+			}
+			if (cachedLyricsDb && typeof cachedLyricsDb === "object") {
+				Object.assign(lyricsCacheRef.current, cachedLyricsDb);
+			}
 			const signedIn = isLoggedIn();
 			setLoggedIn(signedIn);
 
@@ -760,7 +1163,10 @@ function MusicXApp() {
 			) {
 				continue;
 			}
-			const key = `music::${(tr.album || tr.title).toLowerCase()}`;
+			const key = `music::${String(tr.album || tr.title || "")
+				.normalize("NFC")
+				.trim()
+				.toLowerCase()}`;
 			if (!map.has(key)) {
 				map.set(key, {
 					key,
@@ -797,7 +1203,8 @@ function MusicXApp() {
 	const selectAndPlayTrack = useCallback(
 		async (track, autoPlay = true, customQueue = null) => {
 			if (!track) return;
-			if (!isOnlineRef.current && !downloadState.index[track.id]) {
+			const currentDownloads = downloadIndexRef.current;
+			if (!isOnlineRef.current && !currentDownloads[track.id]) {
 				Alert.alert(
 					"Not downloaded",
 					"You're offline. Download this to play it without a connection.",
@@ -808,23 +1215,40 @@ function MusicXApp() {
 			// Maintain exact album song order in the active playback queue
 			if (Array.isArray(customQueue) && customQueue.length > 0) {
 				setPlayQueue(customQueue);
-			} else if (playQueue.length === 0) {
+				playQueueRef.current = customQueue;
+			} else if (playQueueRef.current.length === 0) {
 				const matchingAlb = musicAlbumsFeed.find((a) =>
 					a.tracks.some((tr) => tr.id === track.id),
 				);
-				setPlayQueue(matchingAlb ? matchingAlb.tracks : tracks);
+				const nextQ = matchingAlb ? matchingAlb.tracks : tracksRef.current;
+				setPlayQueue(nextQ);
+				playQueueRef.current = nextQ;
 			}
 
 			gaplessAdvancedTrackIdRef.current = null;
+			streamRetryRef.current = { trackId: track.id, attempts: 0 };
 
-			try {
-				audioPlayer.pause();
-			} catch {}
-			try {
-				videoPlayer.pause();
-			} catch {}
+			if (!audioModeReadyRef.current) {
+				await ensureAudioMode();
+			}
+
+			const isVideo = track.mediaType === "video";
+			// Only pause the OTHER player! Pausing audioPlayer between two audio tracks
+			// releases Android audio focus and can cause background playback to stop.
+			if (isVideo) {
+				try {
+					audioPlayer.pause();
+					audioPlayer.clearLockScreenControls?.();
+				} catch {}
+				lockScreenStateRef.current = { active: false, isBook: false };
+			} else {
+				try {
+					videoPlayer.pause();
+				} catch {}
+			}
 
 			setCurrentTrack(track);
+			currentTrackRef.current = track;
 			loadedTrackIdRef.current = track.id;
 			const savedRate = Number(track.progress?.speed) || playbackRate || 1.0;
 			setPlaybackRate(savedRate);
@@ -835,7 +1259,7 @@ function MusicXApp() {
 					: 0;
 
 			// Downloaded copy first; otherwise stream from the server with the auth token
-			const download = downloadState.index[track.id];
+			const download = currentDownloads[track.id];
 			const source = download
 				? { uri: download.fileUri }
 				: { uri: streamUrl(track), headers: authHeaders() };
@@ -845,10 +1269,14 @@ function MusicXApp() {
 			const artworkUrl =
 				cover && !cover.startsWith("data:")
 					? absoluteUrl(cover)
-					: await getFallbackArtworkUri();
+					: fallbackArtworkUri || (await getFallbackArtworkUri());
 			const isBook = track.mediaType === "audiobook";
 
-			if (track.mediaType === "video") {
+			if (IS_ANDROID && autoPlay) {
+				setPlaybackKeepAlive(true);
+			}
+
+			if (isVideo) {
 				try {
 					await videoPlayer.replaceAsync({
 						...source,
@@ -864,33 +1292,36 @@ function MusicXApp() {
 				} catch {}
 			} else {
 				try {
+					const lockMetadata = {
+						title: track.title,
+						artist: track.artist,
+						albumTitle: isBook ? "Audiobook" : track.album,
+						artworkUrl: artworkUrl || undefined,
+					};
 					audioPlayer.replace(source);
 					audioPlayer.setPlaybackRate(savedRate, "high");
 					if (resumeSec > 2) await audioPlayer.seekTo(resumeSec);
-					audioPlayer.setActiveForLockScreen?.(
-						true,
-						{
-							title: track.title,
-							artist: track.artist,
-							albumTitle: isBook ? "Audiobook" : track.album,
-							artworkUrl: artworkUrl || undefined,
-						},
-						// Audiobooks get ±10s jumps on the lock screen; music stays clean
-						{ showSeekBackward: isBook, showSeekForward: isBook },
-					);
+					// Reuse the active MediaSession across tracks so background playback never drops!
+					if (
+						lockScreenStateRef.current.active &&
+						lockScreenStateRef.current.isBook === isBook &&
+						typeof audioPlayer.updateLockScreenMetadata === "function"
+					) {
+						audioPlayer.updateLockScreenMetadata(lockMetadata);
+					} else {
+						audioPlayer.setActiveForLockScreen?.(
+							true,
+							lockMetadata,
+							// Audiobooks get ±10s jumps on the lock screen; music stays clean
+							{ showSeekBackward: isBook, showSeekForward: isBook },
+						);
+						lockScreenStateRef.current = { active: true, isBook };
+					}
 					if (autoPlay) audioPlayer.play();
 				} catch {}
 			}
 		},
-		[
-			audioPlayer,
-			videoPlayer,
-			playbackRate,
-			playQueue.length,
-			musicAlbumsFeed,
-			tracks,
-			downloadState.index,
-		],
+		[audioPlayer, videoPlayer, playbackRate, musicAlbumsFeed, ensureAudioMode],
 	);
 
 	const togglePlayPause = useCallback(() => {
@@ -953,17 +1384,101 @@ function MusicXApp() {
 
 	const playNextTrack = useCallback(
 		(dir = 1) => {
-			const activeQueue = playQueue.length > 0 ? playQueue : tracks;
+			const activeQueue =
+				playQueueRef.current.length > 0
+					? playQueueRef.current
+					: tracksRef.current;
 			if (activeQueue.length === 0) return;
-			const idx = activeQueue.findIndex((tr) => tr.id === currentTrack?.id);
+			const cur = currentTrackRef.current;
+			const idx = activeQueue.findIndex((tr) => tr.id === cur?.id);
 			const nextIdx =
 				idx === -1 ? 0 : (idx + dir + activeQueue.length) % activeQueue.length;
 			selectAndPlayTrack(activeQueue[nextIdx], true, activeQueue);
 		},
-		[playQueue, tracks, currentTrack, selectAndPlayTrack],
+		[selectAndPlayTrack],
 	);
 
-	// Standard 0ms Gapless transition: immediately start next song in queue with zero wait!
+	playNextTrackRef.current = playNextTrack;
+	flushMobileListenStatsRef.current = flushMobileListenStats;
+	selectAndPlayTrackRef.current = selectAndPlayTrack;
+
+	// Direct native playbackStatusUpdate listener so end-of-track & gapless transitions
+	// execute immediately in the background without waiting on React render cycles.
+	useEffect(() => {
+		if (!audioPlayer?.addListener) return undefined;
+		const sub = audioPlayer.addListener("playbackStatusUpdate", (status) => {
+			const cur = currentTrackRef.current;
+			if (!cur || cur.mediaType === "video") return;
+
+			// Transient streaming error recovery when online (e.g. Wi-Fi -> mobile handoff)
+			if (
+				status?.error &&
+				isOnlineRef.current &&
+				!downloadIndexRef.current[cur.id]
+			) {
+				if (
+					streamRetryRef.current.trackId === cur.id &&
+					streamRetryRef.current.attempts < 1
+				) {
+					streamRetryRef.current.attempts += 1;
+					const resumePos = Number(status.currentTime || 0);
+					setTimeout(() => {
+						if (currentTrackRef.current?.id !== cur.id) return;
+						try {
+							audioPlayer.replace({
+								uri: streamUrl(cur),
+								headers: authHeaders(),
+							});
+							if (resumePos > 1) {
+								audioPlayer.seekTo(resumePos).catch(() => {});
+							}
+							audioPlayer.play();
+						} catch {}
+					}, 1200);
+				}
+				return;
+			}
+
+			const gaplessOn = settingsRef.current?.gaplessPlayback !== false;
+			const dur = Number(status?.duration || cur.durationSec || 0);
+			const pos = Number(status?.currentTime || 0);
+
+			if (
+				gaplessOn &&
+				status?.playing &&
+				dur > 1 &&
+				dur - pos <= 0.15 &&
+				gaplessAdvancedTrackIdRef.current !== cur.id
+			) {
+				gaplessAdvancedTrackIdRef.current = cur.id;
+				flushMobileListenStatsRef
+					.current?.({
+						event: "ended",
+						minSec: 0,
+					})
+					.catch(() => {});
+				playNextTrackRef.current?.(1);
+				return;
+			}
+
+			if (
+				status?.didJustFinish &&
+				gaplessAdvancedTrackIdRef.current !== cur.id
+			) {
+				gaplessAdvancedTrackIdRef.current = cur.id;
+				flushMobileListenStatsRef
+					.current?.({
+						event: "ended",
+						minSec: 0,
+					})
+					.catch(() => {});
+				playNextTrackRef.current?.(1);
+			}
+		});
+		return () => sub?.remove?.();
+	}, [audioPlayer]);
+
+	// Fallback gapless / end-of-track effect (also covers web & video)
 	useEffect(() => {
 		if (!currentTrack) return;
 		const gaplessOn = settings.gaplessPlayback !== false;
@@ -1022,22 +1537,71 @@ function MusicXApp() {
 		[currentTrack],
 	);
 
-	// Downloads: albums (all tracks), audiobooks and videos (single item)
+	// Downloads: multiple albums, individual songs, audiobooks and videos concurrently
+	const ensureDownloadPermissions = useCallback(() => {
+		if (!IS_ANDROID) return;
+		if (!bgPermissions.notificationsGranted) {
+			requestNotificationPermission()
+				.then(() => refreshBgPermissions())
+				.catch(() => {});
+		}
+	}, [bgPermissions.notificationsGranted, refreshBgPermissions]);
+
 	const startDownload = useCallback(
-		(items) => {
+		(items, { batchKey = null, label = null } = {}) => {
+			if (!items?.length) return;
+			const state = groupDownloadState(items, downloadState);
+			if (state.status === "downloading") {
+				const ids = items.map((tr) => tr.id);
+				if (items.length === 1) {
+					cancelDownload(items[0].id);
+				} else {
+					Alert.alert(
+						"Cancel download?",
+						`Stop downloading ${label || "this album"}?`,
+						[
+							{ text: "Keep downloading", style: "cancel" },
+							{
+								text: "Cancel",
+								style: "destructive",
+								onPress: () => cancelDownloads(ids),
+							},
+						],
+					);
+				}
+				return;
+			}
 			if (!isOnlineRef.current) {
 				Alert.alert("Offline", "Connect to the internet to download.");
 				return;
 			}
-			const state = groupDownloadState(items, downloadState);
-			if (state.status === "downloading") {
-				Alert.alert("Downloading", "This download is already in progress.");
-				return;
-			}
-			enqueueDownloads(items);
+			ensureDownloadPermissions();
+			enqueueDownloads(items, batchKey);
 		},
-		[downloadState],
+		[downloadState, ensureDownloadPermissions],
 	);
+
+	const exitSelectMode = useCallback(() => {
+		setSelectMode(false);
+		setSelectedAlbumKeys([]);
+		setSelectedTrackIds([]);
+	}, []);
+
+	const toggleSelectAlbum = useCallback((albumKey) => {
+		setSelectedAlbumKeys((prev) =>
+			prev.includes(albumKey)
+				? prev.filter((k) => k !== albumKey)
+				: [...prev, albumKey],
+		);
+	}, []);
+
+	const toggleSelectTrack = useCallback((trackId) => {
+		setSelectedTrackIds((prev) =>
+			prev.includes(trackId)
+				? prev.filter((id) => id !== trackId)
+				: [...prev, trackId],
+		);
+	}, []);
 
 	const confirmRemoveDownload = useCallback((items, label) => {
 		const ids = items.map((tr) => tr.id);
@@ -1057,6 +1621,10 @@ function MusicXApp() {
 		);
 	}, []);
 
+	const downloadSummary = useMemo(
+		() => getDownloadSummary(downloadState),
+		[downloadState],
+	);
 	const downloadedCount = Object.keys(downloadState.index).length;
 	const downloadedSizeMb = Math.round(
 		Object.values(downloadState.index).reduce(
@@ -1242,6 +1810,587 @@ function MusicXApp() {
 		return { idx, title: chapters[idx]?.title || "" };
 	}, [currentTrack?.chapters, currentTimeSec]);
 
+	// ============================================================================
+	// PLAYLISTS: HELPERS & CRUD (OFFLINE-FIRST + SERVER SYNC)
+	// ============================================================================
+	const allMusicTracks = useMemo(() => {
+		return tracks.filter(
+			(tr) =>
+				tr.mediaType === "music" &&
+				tr.ext !== ".m4b" &&
+				tr.ext !== ".aa" &&
+				tr.ext !== ".aax",
+		);
+	}, [tracks]);
+
+	const tracksById = useMemo(() => {
+		const map = new Map();
+		for (const tr of tracks) map.set(tr.id, tr);
+		return map;
+	}, [tracks]);
+
+	const resolvedPlaylists = useMemo(() => {
+		const q = searchQuery.trim().toLowerCase();
+		return playlists
+			.map((pl) => {
+				const plTracks = (pl.trackIds || [])
+					.map((id) => tracksById.get(id))
+					.filter(Boolean);
+				return { ...pl, tracks: plTracks };
+			})
+			.filter((pl) => {
+				if (!q) return true;
+				if (
+					String(pl.name || "")
+						.toLowerCase()
+						.includes(q)
+				)
+					return true;
+				return pl.tracks.some(
+					(tr) =>
+						tr.title.toLowerCase().includes(q) ||
+						tr.artist.toLowerCase().includes(q) ||
+						tr.album.toLowerCase().includes(q),
+				);
+			});
+	}, [playlists, tracksById, searchQuery]);
+
+	const openPlaylist = useMemo(
+		() => resolvedPlaylists.find((p) => p.id === openPlaylistId) || null,
+		[resolvedPlaylists, openPlaylistId],
+	);
+
+	const persistPlaylists = useCallback((nextList) => {
+		setPlaylists(nextList);
+		saveCachedPlaylists(nextList).catch(() => {});
+	}, []);
+
+	const openCreatePlaylistModal = useCallback((initialTrackIds = []) => {
+		setPlaylistModal({
+			open: true,
+			mode: "create",
+			targetId: null,
+			name: "",
+			selectedIds: Array.isArray(initialTrackIds) ? [...initialTrackIds] : [],
+			search: "",
+			busy: false,
+		});
+	}, []);
+
+	const openEditPlaylistModal = useCallback((pl, mode = "addSongs") => {
+		if (!pl) return;
+		setPlaylistModal({
+			open: true,
+			mode,
+			targetId: pl.id,
+			name: pl.name || "",
+			selectedIds: Array.isArray(pl.trackIds) ? [...pl.trackIds] : [],
+			search: "",
+			busy: false,
+		});
+	}, []);
+
+	const closePlaylistModal = useCallback(() => {
+		setPlaylistModal((prev) => ({ ...prev, open: false, busy: false }));
+	}, []);
+
+	const togglePlaylistModalSong = useCallback((trackId) => {
+		setPlaylistModal((prev) => {
+			const exists = prev.selectedIds.includes(trackId);
+			return {
+				...prev,
+				selectedIds: exists
+					? prev.selectedIds.filter((id) => id !== trackId)
+					: [...prev.selectedIds, trackId],
+			};
+		});
+	}, []);
+
+	const submitPlaylistModal = useCallback(async () => {
+		const trimmedName = playlistModal.name.trim();
+		if (playlistModal.mode !== "addSongs" && !trimmedName) {
+			Alert.alert("Playlist name", "Please give your playlist a name.");
+			return;
+		}
+		setPlaylistModal((prev) => ({ ...prev, busy: true }));
+		try {
+			if (playlistModal.mode === "create") {
+				const now = Date.now();
+				let created = null;
+				if (isOnlineRef.current && isLoggedIn()) {
+					try {
+						const res = await createPlaylistRemote(
+							trimmedName,
+							playlistModal.selectedIds,
+						);
+						if (Array.isArray(res?.playlists)) {
+							persistPlaylists(res.playlists);
+							created = res.playlist || res.playlists[0];
+						}
+					} catch {}
+				}
+				if (!created) {
+					created = {
+						id: `local_pl_${now}_${Math.random().toString(36).slice(2, 7)}`,
+						name: trimmedName,
+						trackIds: [...playlistModal.selectedIds],
+						createdAt: now,
+						updatedAt: now,
+					};
+					persistPlaylists([created, ...playlists]);
+				}
+				setMusicsSubTab("playlists");
+				if (created?.id) setOpenPlaylistId(created.id);
+				closePlaylistModal();
+			} else if (playlistModal.targetId) {
+				const targetId = playlistModal.targetId;
+				const payload =
+					playlistModal.mode === "addSongs"
+						? { trackIds: playlistModal.selectedIds }
+						: { name: trimmedName, trackIds: playlistModal.selectedIds };
+				let synced = false;
+				if (
+					isOnlineRef.current &&
+					isLoggedIn() &&
+					!targetId.startsWith("local_pl_")
+				) {
+					try {
+						const res = await updatePlaylistRemote(targetId, payload);
+						if (Array.isArray(res?.playlists)) {
+							persistPlaylists(res.playlists);
+							synced = true;
+						}
+					} catch {}
+				}
+				if (!synced) {
+					const next = playlists.map((p) =>
+						p.id === targetId
+							? {
+									...p,
+									...(payload.name ? { name: payload.name } : {}),
+									trackIds: [...playlistModal.selectedIds],
+									updatedAt: Date.now(),
+								}
+							: p,
+					);
+					persistPlaylists(next);
+				}
+				closePlaylistModal();
+			}
+		} finally {
+			setPlaylistModal((prev) => ({ ...prev, busy: false }));
+		}
+	}, [playlistModal, playlists, persistPlaylists, closePlaylistModal]);
+
+	const handleRemoveTrackFromPlaylist = useCallback(
+		async (playlistId, trackId) => {
+			const nextLocal = playlists.map((p) =>
+				p.id === playlistId
+					? {
+							...p,
+							trackIds: (p.trackIds || []).filter((id) => id !== trackId),
+							updatedAt: Date.now(),
+						}
+					: p,
+			);
+			persistPlaylists(nextLocal);
+			if (
+				isOnlineRef.current &&
+				isLoggedIn() &&
+				!playlistId.startsWith("local_pl_")
+			) {
+				try {
+					const res = await removeTrackFromPlaylistRemote(playlistId, trackId);
+					if (Array.isArray(res?.playlists)) persistPlaylists(res.playlists);
+				} catch {}
+			}
+		},
+		[playlists, persistPlaylists],
+	);
+
+	const handleToggleTrackInPlaylist = useCallback(
+		async (playlist, track) => {
+			if (!playlist || !track) return;
+			const exists = (playlist.trackIds || []).includes(track.id);
+			if (exists) {
+				await handleRemoveTrackFromPlaylist(playlist.id, track.id);
+				return;
+			}
+			const nextLocal = playlists.map((p) =>
+				p.id === playlist.id
+					? {
+							...p,
+							trackIds: [...(p.trackIds || []), track.id],
+							updatedAt: Date.now(),
+						}
+					: p,
+			);
+			persistPlaylists(nextLocal);
+			if (
+				isOnlineRef.current &&
+				isLoggedIn() &&
+				!playlist.id.startsWith("local_pl_")
+			) {
+				try {
+					const res = await addTracksToPlaylistRemote(playlist.id, [track.id]);
+					if (Array.isArray(res?.playlists)) persistPlaylists(res.playlists);
+				} catch {}
+			}
+		},
+		[playlists, persistPlaylists, handleRemoveTrackFromPlaylist],
+	);
+
+	const confirmDeletePlaylist = useCallback(
+		(pl) => {
+			if (!pl) return;
+			Alert.alert(
+				"Delete playlist?",
+				`Delete "${pl.name}"? Your songs will stay in your library.`,
+				[
+					{ text: "Cancel", style: "cancel" },
+					{
+						text: "Delete",
+						style: "destructive",
+						onPress: async () => {
+							const nextLocal = playlists.filter((p) => p.id !== pl.id);
+							persistPlaylists(nextLocal);
+							if (openPlaylistId === pl.id) setOpenPlaylistId(null);
+							if (
+								isOnlineRef.current &&
+								isLoggedIn() &&
+								!pl.id.startsWith("local_pl_")
+							) {
+								try {
+									const res = await deletePlaylistRemote(pl.id);
+									if (Array.isArray(res?.playlists)) {
+										persistPlaylists(res.playlists);
+									}
+								} catch {}
+							}
+						},
+					},
+				],
+			);
+		},
+		[playlists, persistPlaylists, openPlaylistId],
+	);
+
+	const playlistModalFilteredSongs = useMemo(() => {
+		const q = playlistModal.search.trim().toLowerCase();
+		if (!q) return allMusicTracks;
+		return allMusicTracks.filter(
+			(tr) =>
+				tr.title.toLowerCase().includes(q) ||
+				tr.artist.toLowerCase().includes(q) ||
+				tr.album.toLowerCase().includes(q),
+		);
+	}, [allMusicTracks, playlistModal.search]);
+
+	// ============================================================================
+	// APPLE MUSIC-STYLE LYRICS: DOWNLOAD, CACHE & LIVE SYNCED AUTO-SCROLL
+	// ============================================================================
+	const isCurrentTrackMusic =
+		currentTrack &&
+		currentTrack.mediaType === "music" &&
+		currentTrack.ext !== ".m4b" &&
+		currentTrack.ext !== ".aa" &&
+		currentTrack.ext !== ".aax";
+
+	const makeClientLyricsMetaKey = useCallback((track) => {
+		const norm = (s) =>
+			String(s || "")
+				.toLowerCase()
+				.normalize("NFD")
+				.replace(/[\u0300-\u036f]/g, "")
+				.replace(/[^a-z0-9]+/g, " ")
+				.trim();
+		const t = norm(track?.title || "");
+		if (!t) return "";
+		const a = norm(track?.artist || "");
+		return `meta::${a}::${t}`;
+	}, []);
+
+	const loadLyricsForTrack = useCallback(
+		async (track, { refresh = false } = {}) => {
+			if (track?.mediaType !== "music") return;
+			const trackId = track.id;
+			const metaKey = makeClientLyricsMetaKey(track);
+
+			if (!refresh) {
+				const mem =
+					lyricsCacheRef.current[trackId] ||
+					(metaKey ? lyricsCacheRef.current[metaKey] : null);
+				if (mem?.found) {
+					lyricsCacheRef.current[trackId] = mem;
+					setLyricsState({ status: "ready", trackId, data: mem });
+					return;
+				}
+			}
+
+			if (!refresh) {
+				const stored =
+					(await loadCachedLyrics(trackId)) ||
+					(metaKey ? await loadCachedLyrics(metaKey) : null);
+				if (stored?.found) {
+					lyricsCacheRef.current[trackId] = stored;
+					if (metaKey) lyricsCacheRef.current[metaKey] = stored;
+					if (currentTrackRef.current?.id === trackId) {
+						setLyricsState({ status: "ready", trackId, data: stored });
+					}
+					return;
+				}
+			}
+
+			setLyricsState({ status: "loading", trackId, data: null });
+			try {
+				const data = await fetchLyrics(track, {
+					durationSec: durationSec || track.durationSec || 0,
+					refresh,
+				});
+				if (data) {
+					if (data.found) {
+						const cleanRecord = {
+							found: true,
+							synced: Boolean(data.synced),
+							instrumental: Boolean(data.instrumental),
+							source: data.source || "saved",
+							trackName: data.trackName || track.title || "",
+							artistName: data.artistName || track.artist || "",
+							lines: Array.isArray(data.lines) ? data.lines : [],
+							plainLines: Array.isArray(data.plainLines) ? data.plainLines : [],
+							cachedAt: data.cachedAt || Date.now(),
+						};
+						lyricsCacheRef.current[trackId] = cleanRecord;
+						if (metaKey) lyricsCacheRef.current[metaKey] = cleanRecord;
+						// Always persist permanently in local DB
+						saveLyricsToLocalDb(trackId, cleanRecord, metaKey).catch(() => {});
+						// Ensure it is also persisted in server DB (if not already saved there)
+						if (!data.savedOnServer) {
+							if (isOnlineRef.current && isLoggedIn()) {
+								saveLyricsRemote(trackId, cleanRecord).catch(() => {
+									queueLyricsForServerSync(trackId, cleanRecord).catch(
+										() => {},
+									);
+								});
+							} else {
+								queueLyricsForServerSync(trackId, cleanRecord).catch(() => {});
+							}
+						}
+					} else if (!lyricsCacheRef.current[trackId]?.found) {
+						saveCachedLyrics(trackId, data, metaKey).catch(() => {});
+					}
+				}
+				if (currentTrackRef.current?.id === trackId) {
+					setLyricsState({
+						status: "ready",
+						trackId,
+						data: data || {
+							found: false,
+							synced: false,
+							instrumental: false,
+							lines: [],
+							plainLines: [],
+						},
+					});
+				}
+			} catch {
+				if (currentTrackRef.current?.id === trackId) {
+					setLyricsState({ status: "error", trackId, data: null });
+				}
+			}
+		},
+		[durationSec, makeClientLyricsMetaKey],
+	);
+
+	// Load lyrics whenever lyrics mode is active or track changes while lyrics mode is open
+	useEffect(() => {
+		if (!nowPlayingOpen) {
+			setLyricsMode(false);
+			return;
+		}
+		if (!isCurrentTrackMusic) {
+			setLyricsMode(false);
+			return;
+		}
+		if (lyricsMode && currentTrack) {
+			lyricsLineOffsetsRef.current = {};
+			lastScrolledLyricRef.current = -1;
+			lyricsUserScrollingRef.current = false;
+			lyricsScrollRef.current?.scrollTo?.({ y: 0, animated: false });
+			loadLyricsForTrack(currentTrack);
+		}
+	}, [
+		nowPlayingOpen,
+		lyricsMode,
+		currentTrack?.id,
+		isCurrentTrackMusic,
+		loadLyricsForTrack,
+		currentTrack,
+	]);
+
+	const activeLyricIndex = useMemo(() => {
+		const data = lyricsState.data;
+		if (
+			!lyricsMode ||
+			lyricsState.trackId !== currentTrack?.id ||
+			!data?.synced ||
+			!Array.isArray(data.lines) ||
+			data.lines.length === 0
+		) {
+			return -1;
+		}
+		const tSec = currentTimeSec + 0.15;
+		let idx = -1;
+		for (let i = 0; i < data.lines.length; i++) {
+			if (tSec >= data.lines[i].timeSec) {
+				idx = i;
+			} else {
+				break;
+			}
+		}
+		return idx;
+	}, [
+		lyricsMode,
+		lyricsState.data,
+		lyricsState.trackId,
+		currentTrack?.id,
+		currentTimeSec,
+	]);
+
+	const syncedLyricItems = useMemo(() => {
+		const raw = lyricsState.data?.lines;
+		if (!Array.isArray(raw)) return [];
+		const tid = lyricsState.trackId || "t";
+		return raw.map((line, i) => ({
+			...line,
+			idx: i,
+			key: `${tid}-s-${i}-${line.timeSec}`,
+		}));
+	}, [lyricsState.data?.lines, lyricsState.trackId]);
+
+	const plainLyricItems = useMemo(() => {
+		const raw = lyricsState.data?.plainLines;
+		if (!Array.isArray(raw)) return [];
+		const tid = lyricsState.trackId || "t";
+		return raw.map((text, i) => ({
+			text,
+			key: `${tid}-p-${i}`,
+		}));
+	}, [lyricsState.data?.plainLines, lyricsState.trackId]);
+
+	const showPreSongDots = useMemo(() => {
+		const data = lyricsState.data;
+		if (
+			!lyricsMode ||
+			!data?.synced ||
+			!Array.isArray(data.lines) ||
+			data.lines.length === 0
+		) {
+			return false;
+		}
+		const firstVocal = data.lines.find((l) => l.text);
+		return Boolean(firstVocal && currentTimeSec < firstVocal.timeSec - 0.8);
+	}, [lyricsMode, lyricsState.data, currentTimeSec]);
+
+	// Smoothly scroll the active synced lyric line into Apple Music's upper-center focal zone
+	useEffect(() => {
+		if (!lyricsMode || activeLyricIndex < 0) return;
+		if (lastScrolledLyricRef.current === activeLyricIndex) return;
+		if (lyricsUserScrollingRef.current) return;
+		const pos = lyricsLineOffsetsRef.current[activeLyricIndex];
+		if (!pos) return;
+		lastScrolledLyricRef.current = activeLyricIndex;
+		const viewportH = lyricsViewportHeightRef.current || 360;
+		const targetY = Math.max(0, pos.y - viewportH * 0.28);
+		lyricsScrollRef.current?.scrollTo?.({ y: targetY, animated: true });
+	}, [lyricsMode, activeLyricIndex]);
+
+	const handleLyricsUserScrollBegin = useCallback(() => {
+		lyricsUserScrollingRef.current = true;
+		if (lyricsScrollResumeTimerRef.current) {
+			clearTimeout(lyricsScrollResumeTimerRef.current);
+		}
+	}, []);
+
+	const handleLyricsUserScrollEnd = useCallback(() => {
+		if (lyricsScrollResumeTimerRef.current) {
+			clearTimeout(lyricsScrollResumeTimerRef.current);
+		}
+		lyricsScrollResumeTimerRef.current = setTimeout(() => {
+			lyricsUserScrollingRef.current = false;
+			lyricsScrollResumeTimerRef.current = null;
+		}, 4000);
+	}, []);
+
+	const activeTracksForSelect = useMemo(() => {
+		if (activeTab === "musics") return musicTracks;
+		if (activeTab === "audiobooks") return audiobookTracks;
+		if (activeTab === "videos") {
+			return openVideoFolder ? openFolderVideoTracks : videoTracks;
+		}
+		return [];
+	}, [
+		activeTab,
+		musicTracks,
+		audiobookTracks,
+		openVideoFolder,
+		openFolderVideoTracks,
+		videoTracks,
+	]);
+
+	const selectedDownloadBatch = useMemo(() => {
+		if (!selectMode) return { count: 0, trackCount: 0, batches: [] };
+		if (activeTab === "albums") {
+			const batches = [];
+			let trackCount = 0;
+			for (const alb of musicAlbumsFeed) {
+				if (!selectedAlbumKeys.includes(alb.key)) continue;
+				const missing = alb.tracks.filter((tr) => !downloadState.index[tr.id]);
+				if (missing.length > 0) {
+					batches.push({ key: alb.key, tracks: missing });
+					trackCount += missing.length;
+				}
+			}
+			return {
+				count: selectedAlbumKeys.length,
+				trackCount,
+				batches,
+			};
+		}
+		const chosen = activeTracksForSelect.filter(
+			(tr) => selectedTrackIds.includes(tr.id) && !downloadState.index[tr.id],
+		);
+		return {
+			count: selectedTrackIds.length,
+			trackCount: chosen.length,
+			batches: chosen.map((tr) => ({ key: `file::${tr.id}`, tracks: [tr] })),
+		};
+	}, [
+		selectMode,
+		activeTab,
+		musicAlbumsFeed,
+		selectedAlbumKeys,
+		activeTracksForSelect,
+		selectedTrackIds,
+		downloadState.index,
+	]);
+
+	const startSelectedDownloads = useCallback(() => {
+		if (!isOnlineRef.current) {
+			Alert.alert("Offline", "Connect to the internet to download.");
+			return;
+		}
+		if (selectedDownloadBatch.trackCount === 0) {
+			exitSelectMode();
+			return;
+		}
+		ensureDownloadPermissions();
+		for (const batch of selectedDownloadBatch.batches) {
+			enqueueDownloads(batch.tracks, batch.key);
+		}
+		exitSelectMode();
+	}, [selectedDownloadBatch, ensureDownloadPermissions, exitSelectMode]);
+
 	const renderTrackRow = (
 		tr,
 		index = 0,
@@ -1251,18 +2400,30 @@ function MusicXApp() {
 		const isCurrent = currentTrack?.id === tr.id;
 		const savedSec = Number(tr.progress?.positionSec || 0);
 		const available = isTrackAvailable(tr);
-		const isDownloaded = Boolean(downloadState.index[tr.id]);
-		const canDownloadSingly =
-			IS_NATIVE && (tr.mediaType === "audiobook" || tr.mediaType === "video");
-		const dlState = groupDownloadState([tr], downloadState);
+		const dlState = trackDownloadState(tr.id, downloadState);
+		const isDownloaded = dlState.status === "done";
+		const isDownloading = dlState.status === "downloading";
+		const isQueued = dlState.status === "queued";
+		const isFailed = dlState.status === "error";
+		const pct = Math.round((dlState.progress || 0) * 100);
+		const selectableRow = selectMode && activeTab !== "albums";
+		const isSelected = selectableRow && selectedTrackIds.includes(tr.id);
 		const trkNum = tr.trackNumber > 0 ? tr.trackNumber : index + 1;
 		const displayTitle = showTrackNumber ? `${trkNum}. ${tr.title}` : tr.title;
 		return (
 			<Pressable
 				key={tr.id}
-				onPress={() => selectAndPlayTrack(tr, true, queueContext)}
+				onPress={() => {
+					if (selectableRow) {
+						toggleSelectTrack(tr.id);
+						return;
+					}
+					selectAndPlayTrack(tr, true, queueContext);
+				}}
 				onLongPress={
-					isDownloaded ? () => confirmRemoveDownload([tr], tr.title) : undefined
+					isDownloaded && !selectableRow
+						? () => confirmRemoveDownload([tr], tr.title)
+						: undefined
 				}
 				style={[
 					styles.trackRow,
@@ -1270,10 +2431,37 @@ function MusicXApp() {
 						backgroundColor: isCurrent
 							? t.colors.primaryContainer
 							: t.colors.surfaceContainerLow,
-						opacity: available ? 1 : 0.38,
+						borderColor: isSelected ? t.colors.secondary : "transparent",
+						borderWidth: 1,
+						opacity: available || selectableRow ? 1 : 0.38,
 					},
 				]}
 			>
+				{selectableRow && (
+					<View
+						style={[
+							styles.selectCheckbox,
+							{
+								borderColor: isSelected ? t.colors.secondary : t.colors.outline,
+								backgroundColor: isSelected
+									? t.colors.secondary
+									: "transparent",
+							},
+						]}
+					>
+						{isSelected && (
+							<Text
+								style={{
+									color: t.colors.onSecondary,
+									fontSize: 12,
+									fontWeight: "700",
+								}}
+							>
+								✓
+							</Text>
+						)}
+					</View>
+				)}
 				<CoverImage uri={tr.coverUri} size={50} borderRadius={12} t={t} />
 				<View style={{ flex: 1, paddingHorizontal: 14 }}>
 					<Text
@@ -1313,13 +2501,69 @@ function MusicXApp() {
 								{savedSec > 2 ? `Resume ${formatTime(savedSec)}` : ""}
 							</Text>
 						)}
+					{IS_NATIVE && (isDownloading || isQueued || isFailed) && (
+						<View style={styles.trackDlEvolutionWrap}>
+							<Text
+								style={[
+									t.type.labelSmall,
+									styles.tabularText,
+									{
+										color: isFailed
+											? t.colors.error
+											: isQueued
+												? t.colors.onSurfaceVariant
+												: t.colors.secondary,
+									},
+								]}
+								numberOfLines={1}
+							>
+								{isDownloading
+									? dlState.totalBytes > 0
+										? `Downloading ${pct}% · ${formatBytesShort(dlState.bytesWritten)} / ${formatBytesShort(dlState.totalBytes)}`
+										: `Downloading ${pct}%`
+									: isQueued
+										? "Queued for download…"
+										: "Download failed · Tap icon to retry"}
+							</Text>
+							{!isFailed && (
+								<View
+									style={[
+										styles.trackDlBarTrack,
+										{ backgroundColor: t.colors.surfaceContainerHighest },
+									]}
+								>
+									<View
+										style={[
+											styles.trackDlBarFill,
+											{
+												width: `${isQueued ? 8 : Math.max(3, pct)}%`,
+												backgroundColor: isQueued
+													? t.colors.outline
+													: t.colors.secondary,
+											},
+										]}
+									/>
+								</View>
+							)}
+						</View>
+					)}
 				</View>
-				{canDownloadSingly && dlState.status !== "done" ? (
-					<DownloadButton
-						state={dlState}
-						color={t.colors.secondary}
-						onPress={() => startDownload([tr])}
-					/>
+				{IS_NATIVE && !selectableRow ? (
+					!isDownloaded ? (
+						<View style={styles.trackRightActions}>
+							<DownloadButton
+								state={dlState}
+								color={t.colors.secondary}
+								errorColor={t.colors.error}
+								onPress={() =>
+									startDownload([tr], {
+										batchKey: `file::${tr.id}`,
+										label: tr.title,
+									})
+								}
+							/>
+						</View>
+					) : null
 				) : (
 					<View
 						style={[
@@ -1424,6 +2668,208 @@ function MusicXApp() {
 				</View>
 			</View>
 
+			{/* Live concurrent downloads banner (Android & iOS) */}
+			{IS_NATIVE &&
+				(downloadSummary.pendingCount > 0 ||
+					downloadSummary.errorCount > 0) && (
+					<View style={styles.dlBannerWrap}>
+						<View
+							style={[
+								styles.dlBannerCard,
+								{
+									backgroundColor: t.colors.surfaceContainer,
+									borderColor:
+										downloadSummary.pendingCount > 0
+											? "rgba(0, 230, 118, 0.35)"
+											: "rgba(242, 184, 181, 0.35)",
+								},
+							]}
+						>
+							<View style={{ flex: 1, paddingRight: 10 }}>
+								<Text
+									style={[
+										t.type.labelLarge,
+										styles.tabularText,
+										{
+											color:
+												downloadSummary.pendingCount > 0
+													? t.colors.secondary
+													: t.colors.error,
+										},
+									]}
+									numberOfLines={1}
+								>
+									{downloadSummary.pendingCount > 0
+										? `Downloading ${downloadSummary.downloadingCount} ${downloadSummary.downloadingCount === 1 ? "file" : "files"}${downloadSummary.queuedCount > 0 ? ` · ${downloadSummary.queuedCount} queued` : ""} · ${Math.round(downloadSummary.overallProgress * 100)}%`
+										: `${downloadSummary.errorCount} ${downloadSummary.errorCount === 1 ? "download" : "downloads"} failed`}
+								</Text>
+								{downloadSummary.pendingCount > 0 && (
+									<View
+										style={[
+											styles.trackDlBarTrack,
+											{
+												backgroundColor: t.colors.surfaceContainerHighest,
+												marginTop: 6,
+											},
+										]}
+									>
+										<View
+											style={[
+												styles.trackDlBarFill,
+												{
+													width: `${Math.max(4, Math.round(downloadSummary.overallProgress * 100))}%`,
+													backgroundColor: t.colors.secondary,
+												},
+											]}
+										/>
+									</View>
+								)}
+							</View>
+							<View style={styles.dlBannerActions}>
+								{downloadSummary.errorCount > 0 && (
+									<Pressable
+										onPress={() => {
+											ensureDownloadPermissions();
+											retryFailedDownloads();
+										}}
+										style={[
+											styles.dlBannerBtn,
+											{ backgroundColor: t.colors.secondary },
+										]}
+									>
+										<Text
+											style={[
+												t.type.labelSmall,
+												{ color: t.colors.onSecondary, fontWeight: "600" },
+											]}
+										>
+											Retry
+										</Text>
+									</Pressable>
+								)}
+								<Pressable
+									onPress={() => cancelAllDownloads()}
+									style={[
+										styles.dlBannerBtn,
+										{ backgroundColor: t.colors.surfaceContainerHigh },
+									]}
+								>
+									<Text
+										style={[
+											t.type.labelSmall,
+											{ color: t.colors.onSurfaceVariant },
+										]}
+									>
+										{downloadSummary.pendingCount > 0 ? "Cancel all" : "Clear"}
+									</Text>
+								</Pressable>
+							</View>
+						</View>
+					</View>
+				)}
+
+			{/* Multi-select batch download action bar */}
+			{IS_NATIVE && selectMode && activeTab !== "options" && (
+				<View style={styles.dlBannerWrap}>
+					<View
+						style={[
+							styles.dlBannerCard,
+							{
+								backgroundColor: t.colors.primaryContainer,
+								borderColor: "#7B1FA2",
+							},
+						]}
+					>
+						<Text
+							style={[
+								t.type.labelLarge,
+								{ color: t.colors.onPrimaryContainer, flex: 1 },
+							]}
+							numberOfLines={1}
+						>
+							{activeTab === "albums"
+								? `${selectedDownloadBatch.count} ${selectedDownloadBatch.count === 1 ? "album" : "albums"} (${selectedDownloadBatch.trackCount} new songs)`
+								: `${selectedDownloadBatch.count} ${selectedDownloadBatch.count === 1 ? "file" : "files"} selected`}
+						</Text>
+						<View style={styles.dlBannerActions}>
+							<Pressable
+								onPress={() => {
+									if (activeTab === "albums") {
+										const allPending = musicAlbumsFeed
+											.filter(
+												(alb) =>
+													groupDownloadState(alb.tracks, downloadState)
+														.status !== "done",
+											)
+											.map((alb) => alb.key);
+										setSelectedAlbumKeys(
+											selectedAlbumKeys.length === allPending.length
+												? []
+												: allPending,
+										);
+									} else {
+										const allPending = activeTracksForSelect
+											.filter((tr) => !downloadState.index[tr.id])
+											.map((tr) => tr.id);
+										setSelectedTrackIds(
+											selectedTrackIds.length === allPending.length
+												? []
+												: allPending,
+										);
+									}
+								}}
+								style={[
+									styles.dlBannerBtn,
+									{ backgroundColor: t.colors.surfaceContainerHigh },
+								]}
+							>
+								<Text
+									style={[t.type.labelSmall, { color: t.colors.onSurface }]}
+								>
+									All
+								</Text>
+							</Pressable>
+							<Pressable
+								onPress={startSelectedDownloads}
+								disabled={selectedDownloadBatch.trackCount === 0}
+								style={[
+									styles.dlBannerBtn,
+									{
+										backgroundColor: t.colors.secondary,
+										opacity: selectedDownloadBatch.trackCount === 0 ? 0.45 : 1,
+									},
+								]}
+							>
+								<Text
+									style={[
+										t.type.labelSmall,
+										{ color: t.colors.onSecondary, fontWeight: "600" },
+									]}
+								>
+									Download
+								</Text>
+							</Pressable>
+							<Pressable
+								onPress={exitSelectMode}
+								style={[
+									styles.dlBannerBtn,
+									{ backgroundColor: t.colors.surfaceContainerHigh },
+								]}
+							>
+								<Text
+									style={[
+										t.type.labelSmall,
+										{ color: t.colors.onSurfaceVariant },
+									]}
+								>
+									Done
+								</Text>
+							</Pressable>
+						</View>
+					</View>
+				</View>
+			)}
+
 			{/* Inline Video Stage when a video file is active */}
 			{isVideoTrack && (
 				<View
@@ -1520,38 +2966,563 @@ function MusicXApp() {
 							</View>
 						)}
 
-					{/* 1. DOCK TAB: MUSICS (Full list scroll feed of music tracks) */}
+					{/* 1. DOCK TAB: MUSICS (All Songs + Custom Playlists) */}
 					{activeTab === "musics" && (
 						<View>
-							<View style={styles.feedHeader}>
-								<Text
-									style={[
-										t.type.bodyMedium,
-										{ color: t.colors.onSurfaceVariant },
-									]}
-								>
-									{musicTracks.length} musics • Gapless 0ms
-								</Text>
+							{/* M3 Segmented Sub-Tab Switcher: All Songs | Playlists */}
+							<View style={styles.subTabRow}>
 								<Pressable
 									onPress={() => {
-										if (musicTracks.length > 0) {
-											selectAndPlayTrack(musicTracks[0], true, musicTracks);
-										}
+										setMusicsSubTab("songs");
+										setOpenPlaylistId(null);
 									}}
 									style={[
-										styles.tonalBtn,
-										{ backgroundColor: t.colors.surfaceContainerHigh },
+										styles.subTabPill,
+										{
+											backgroundColor:
+												musicsSubTab === "songs"
+													? t.colors.primaryContainer
+													: t.colors.surfaceContainerLow,
+											borderColor:
+												musicsSubTab === "songs"
+													? "rgba(0, 230, 118, 0.35)"
+													: t.colors.outlineVariant,
+										},
 									]}
 								>
 									<Text
-										style={[t.type.labelLarge, { color: t.colors.onSurface }]}
+										style={[
+											t.type.labelLarge,
+											{
+												color:
+													musicsSubTab === "songs"
+														? t.colors.secondary
+														: t.colors.onSurfaceVariant,
+												fontWeight: musicsSubTab === "songs" ? "600" : "500",
+											},
+										]}
 									>
-										Play All
+										Songs ({musicTracks.length})
+									</Text>
+								</Pressable>
+
+								<Pressable
+									onPress={() => {
+										if (selectMode) exitSelectMode();
+										setMusicsSubTab("playlists");
+									}}
+									style={[
+										styles.subTabPill,
+										{
+											backgroundColor:
+												musicsSubTab === "playlists"
+													? t.colors.primaryContainer
+													: t.colors.surfaceContainerLow,
+											borderColor:
+												musicsSubTab === "playlists"
+													? "rgba(0, 230, 118, 0.35)"
+													: t.colors.outlineVariant,
+										},
+									]}
+								>
+									<IconPlaylist
+										size={16}
+										color={
+											musicsSubTab === "playlists"
+												? t.colors.secondary
+												: t.colors.onSurfaceVariant
+										}
+									/>
+									<Text
+										style={[
+											t.type.labelLarge,
+											{
+												color:
+													musicsSubTab === "playlists"
+														? t.colors.secondary
+														: t.colors.onSurfaceVariant,
+												fontWeight:
+													musicsSubTab === "playlists" ? "600" : "500",
+											},
+										]}
+									>
+										Playlists ({playlists.length})
 									</Text>
 								</Pressable>
 							</View>
-							{musicTracks.map((tr, i) =>
-								renderTrackRow(tr, i, musicTracks, false),
+
+							{musicsSubTab === "songs" ? (
+								<>
+									<View style={styles.feedHeader}>
+										<Text
+											style={[
+												t.type.bodyMedium,
+												{ color: t.colors.onSurfaceVariant, flex: 1 },
+											]}
+										>
+											{musicTracks.length} musics • Gapless 0ms
+										</Text>
+										<View style={styles.feedHeaderActions}>
+											{IS_NATIVE && musicTracks.length > 0 && (
+												<Pressable
+													onPress={() => {
+														if (selectMode) exitSelectMode();
+														else setSelectMode(true);
+													}}
+													style={[
+														styles.tonalBtn,
+														{
+															backgroundColor: selectMode
+																? t.colors.secondary
+																: t.colors.surfaceContainerHigh,
+														},
+													]}
+												>
+													<Text
+														style={[
+															t.type.labelLarge,
+															{
+																color: selectMode
+																	? t.colors.onSecondary
+																	: t.colors.onSurface,
+															},
+														]}
+													>
+														{selectMode ? "Cancel" : "Select"}
+													</Text>
+												</Pressable>
+											)}
+											<Pressable
+												onPress={() => {
+													if (musicTracks.length > 0) {
+														selectAndPlayTrack(
+															musicTracks[0],
+															true,
+															musicTracks,
+														);
+													}
+												}}
+												style={[
+													styles.tonalBtn,
+													{ backgroundColor: t.colors.surfaceContainerHigh },
+												]}
+											>
+												<Text
+													style={[
+														t.type.labelLarge,
+														{ color: t.colors.onSurface },
+													]}
+												>
+													Play All
+												</Text>
+											</Pressable>
+										</View>
+									</View>
+									{musicTracks.map((tr, i) =>
+										renderTrackRow(tr, i, musicTracks, false),
+									)}
+								</>
+							) : openPlaylist ? (
+								<View>
+									{/* Opened Playlist Detail View */}
+									<View style={styles.feedHeader}>
+										<Pressable
+											onPress={() => setOpenPlaylistId(null)}
+											style={[
+												styles.tonalBtn,
+												{ backgroundColor: t.colors.surfaceContainerHigh },
+											]}
+										>
+											<Text
+												style={[
+													t.type.labelLarge,
+													{ color: t.colors.onSurface },
+												]}
+											>
+												← Playlists
+											</Text>
+										</Pressable>
+										<View style={styles.feedHeaderActions}>
+											<Pressable
+												onPress={() =>
+													openEditPlaylistModal(openPlaylist, "edit")
+												}
+												style={[
+													styles.playlistIconActionBtn,
+													{ backgroundColor: t.colors.surfaceContainerHigh },
+												]}
+												accessibilityLabel="Rename playlist"
+											>
+												<IconEdit size={18} color={t.colors.onSurface} />
+											</Pressable>
+											<Pressable
+												onPress={() => confirmDeletePlaylist(openPlaylist)}
+												style={[
+													styles.playlistIconActionBtn,
+													{ backgroundColor: t.colors.surfaceContainerHigh },
+												]}
+												accessibilityLabel="Delete playlist"
+											>
+												<IconTrash size={18} color={t.colors.error} />
+											</Pressable>
+										</View>
+									</View>
+
+									<View
+										style={[
+											styles.playlistHeroCard,
+											{ backgroundColor: t.colors.surfaceContainerLow },
+										]}
+									>
+										<PlaylistCover
+											tracks={openPlaylist.tracks}
+											size={82}
+											borderRadius={18}
+											t={t}
+										/>
+										<View style={{ flex: 1, marginLeft: 16 }}>
+											<Text
+												style={[
+													t.type.titleLarge,
+													{ color: t.colors.onSurface },
+												]}
+												numberOfLines={2}
+											>
+												{openPlaylist.name}
+											</Text>
+											<Text
+												style={[
+													t.type.bodyMedium,
+													{ color: t.colors.onSurfaceVariant, marginTop: 4 },
+												]}
+											>
+												{openPlaylist.tracks.length}{" "}
+												{openPlaylist.tracks.length === 1 ? "song" : "songs"}
+											</Text>
+											<View style={styles.playlistHeroActions}>
+												<Pressable
+													onPress={() => {
+														if (openPlaylist.tracks.length > 0) {
+															selectAndPlayTrack(
+																openPlaylist.tracks[0],
+																true,
+																openPlaylist.tracks,
+															);
+														}
+													}}
+													disabled={openPlaylist.tracks.length === 0}
+													style={[
+														styles.tonalBtn,
+														{
+															backgroundColor:
+																openPlaylist.tracks.length > 0
+																	? t.colors.secondary
+																	: t.colors.surfaceContainerHighest,
+															opacity: openPlaylist.tracks.length > 0 ? 1 : 0.5,
+														},
+													]}
+												>
+													<Text
+														style={[
+															t.type.labelLarge,
+															{
+																color:
+																	openPlaylist.tracks.length > 0
+																		? t.colors.onSecondary
+																		: t.colors.onSurfaceVariant,
+																fontWeight: "600",
+															},
+														]}
+													>
+														Play
+													</Text>
+												</Pressable>
+												<Pressable
+													onPress={() =>
+														openEditPlaylistModal(openPlaylist, "addSongs")
+													}
+													style={[
+														styles.tonalBtn,
+														{ backgroundColor: t.colors.surfaceContainerHigh },
+													]}
+												>
+													<Text
+														style={[
+															t.type.labelLarge,
+															{ color: t.colors.onSurface },
+														]}
+													>
+														+ Add Songs
+													</Text>
+												</Pressable>
+											</View>
+										</View>
+									</View>
+
+									{openPlaylist.tracks.length === 0 ? (
+										<View
+											style={[
+												styles.m3Card,
+												{
+													backgroundColor: t.colors.surfaceContainerLow,
+													alignItems: "center",
+													paddingVertical: 28,
+												},
+											]}
+										>
+											<Text
+												style={[
+													t.type.titleMedium,
+													{ color: t.colors.onSurface },
+												]}
+											>
+												No songs in this playlist yet
+											</Text>
+											<Text
+												style={[
+													t.type.bodyMedium,
+													{
+														color: t.colors.onSurfaceVariant,
+														marginTop: 6,
+														textAlign: "center",
+													},
+												]}
+											>
+												Tap "+ Add Songs" to build your mix.
+											</Text>
+										</View>
+									) : (
+										openPlaylist.tracks.map((tr, idx) => {
+											const isCurrent = currentTrack?.id === tr.id;
+											return (
+												<Pressable
+													key={`${openPlaylist.id}-${tr.id}`}
+													onPress={() =>
+														selectAndPlayTrack(tr, true, openPlaylist.tracks)
+													}
+													style={[
+														styles.trackRow,
+														{
+															backgroundColor: isCurrent
+																? t.colors.primaryContainer
+																: t.colors.surfaceContainerLow,
+														},
+													]}
+												>
+													<CoverImage
+														uri={tr.coverUri}
+														size={48}
+														borderRadius={12}
+														t={t}
+													/>
+													<View style={{ flex: 1, paddingHorizontal: 14 }}>
+														<Text
+															style={[
+																t.type.titleMedium,
+																{
+																	color: isCurrent
+																		? t.colors.onPrimaryContainer
+																		: t.colors.onSurface,
+																},
+															]}
+															numberOfLines={1}
+														>
+															{idx + 1}. {tr.title}
+														</Text>
+														<Text
+															style={[
+																t.type.bodyMedium,
+																{
+																	color: t.colors.onSurfaceVariant,
+																	marginTop: 2,
+																},
+															]}
+															numberOfLines={1}
+														>
+															{tr.artist} • {tr.album}
+														</Text>
+													</View>
+													<Pressable
+														onPress={(e) => {
+															e.stopPropagation?.();
+															handleRemoveTrackFromPlaylist(
+																openPlaylist.id,
+																tr.id,
+															);
+														}}
+														hitSlop={10}
+														style={styles.playlistRemoveBtn}
+														accessibilityLabel="Remove from playlist"
+													>
+														<IconClose
+															size={17}
+															color={t.colors.onSurfaceVariant}
+														/>
+													</Pressable>
+												</Pressable>
+											);
+										})
+									)}
+								</View>
+							) : (
+								<View>
+									{/* Playlists Overview */}
+									<View style={styles.feedHeader}>
+										<Text
+											style={[
+												t.type.bodyMedium,
+												{ color: t.colors.onSurfaceVariant, flex: 1 },
+											]}
+										>
+											{resolvedPlaylists.length}{" "}
+											{resolvedPlaylists.length === 1
+												? "playlist"
+												: "playlists"}
+										</Text>
+										<Pressable
+											onPress={() => openCreatePlaylistModal([])}
+											style={[
+												styles.tonalBtn,
+												styles.newPlaylistCta,
+												{ backgroundColor: t.colors.secondary },
+											]}
+										>
+											<IconPlus size={16} color={t.colors.onSecondary} />
+											<Text
+												style={[
+													t.type.labelLarge,
+													{
+														color: t.colors.onSecondary,
+														fontWeight: "600",
+													},
+												]}
+											>
+												New Playlist
+											</Text>
+										</Pressable>
+									</View>
+
+									{resolvedPlaylists.length === 0 ? (
+										<View
+											style={[
+												styles.m3Card,
+												{
+													backgroundColor: t.colors.surfaceContainerLow,
+													alignItems: "center",
+													paddingVertical: 32,
+												},
+											]}
+										>
+											<View style={styles.playlistEmptyIcon}>
+												<IconPlaylist size={28} color="#00E676" />
+											</View>
+											<Text
+												style={[
+													t.type.titleLarge,
+													{ color: t.colors.onSurface, marginTop: 14 },
+												]}
+											>
+												Create your first playlist
+											</Text>
+											<Text
+												style={[
+													t.type.bodyMedium,
+													{
+														color: t.colors.onSurfaceVariant,
+														marginTop: 6,
+														textAlign: "center",
+														maxWidth: 280,
+													},
+												]}
+											>
+												Give it a name and pick your favorite songs to play
+												anytime.
+											</Text>
+											<Pressable
+												onPress={() => openCreatePlaylistModal([])}
+												style={[
+													styles.tonalBtn,
+													{
+														backgroundColor: t.colors.secondary,
+														marginTop: 18,
+													},
+												]}
+											>
+												<Text
+													style={[
+														t.type.labelLarge,
+														{
+															color: t.colors.onSecondary,
+															fontWeight: "600",
+														},
+													]}
+												>
+													+ Create Playlist
+												</Text>
+											</Pressable>
+										</View>
+									) : (
+										resolvedPlaylists.map((pl) => (
+											<Pressable
+												key={pl.id}
+												onPress={() => setOpenPlaylistId(pl.id)}
+												style={[
+													styles.trackRow,
+													{ backgroundColor: t.colors.surfaceContainerLow },
+												]}
+											>
+												<PlaylistCover
+													tracks={pl.tracks}
+													size={54}
+													borderRadius={14}
+													t={t}
+												/>
+												<View style={{ flex: 1, paddingHorizontal: 14 }}>
+													<Text
+														style={[
+															t.type.titleMedium,
+															{ color: t.colors.onSurface, fontWeight: "600" },
+														]}
+														numberOfLines={1}
+													>
+														{pl.name}
+													</Text>
+													<Text
+														style={[
+															t.type.bodyMedium,
+															{
+																color: t.colors.onSurfaceVariant,
+																marginTop: 2,
+															},
+														]}
+														numberOfLines={1}
+													>
+														{pl.tracks.length}{" "}
+														{pl.tracks.length === 1 ? "song" : "songs"}
+													</Text>
+												</View>
+												{pl.tracks.length > 0 && (
+													<Pressable
+														onPress={(e) => {
+															e.stopPropagation?.();
+															selectAndPlayTrack(pl.tracks[0], true, pl.tracks);
+														}}
+														hitSlop={8}
+														style={[
+															styles.playlistQuickPlayBtn,
+															{
+																backgroundColor: t.colors.surfaceContainerHigh,
+															},
+														]}
+														accessibilityLabel={`Play ${pl.name}`}
+													>
+														<IconPlay size={18} color={t.colors.secondary} />
+													</Pressable>
+												)}
+											</Pressable>
+										))
+									)}
+								</View>
 							)}
 						</View>
 					)}
@@ -1563,19 +3534,54 @@ function MusicXApp() {
 								<Text
 									style={[
 										t.type.bodyMedium,
-										{ color: t.colors.onSurfaceVariant },
+										{ color: t.colors.onSurfaceVariant, flex: 1 },
 									]}
 								>
-									{musicAlbumsFeed.length} music albums • Tap an album to
-									open/close its songs
+									{musicAlbumsFeed.length} albums
+									{selectMode
+										? " • Tap albums to select"
+										: " • Tap to open songs"}
 								</Text>
+								{IS_NATIVE && musicAlbumsFeed.length > 0 && (
+									<Pressable
+										onPress={() => {
+											if (selectMode) exitSelectMode();
+											else setSelectMode(true);
+										}}
+										style={[
+											styles.tonalBtn,
+											{
+												backgroundColor: selectMode
+													? t.colors.secondary
+													: t.colors.surfaceContainerHigh,
+											},
+										]}
+									>
+										<Text
+											style={[
+												t.type.labelLarge,
+												{
+													color: selectMode
+														? t.colors.onSecondary
+														: t.colors.onSurface,
+												},
+											]}
+										>
+											{selectMode ? "Cancel" : "Select multiple"}
+										</Text>
+									</Pressable>
+								)}
 							</View>
 
 							<View style={styles.albumsGrid}>
 								{musicAlbumsFeed.map((alb) => {
-									const isExpanded = expandedAlbumKeys.includes(alb.key);
+									const isExpanded =
+										!selectMode && expandedAlbumKeys.includes(alb.key);
+									const isSelected =
+										selectMode && selectedAlbumKeys.includes(alb.key);
 									const albDl = groupDownloadState(alb.tracks, downloadState);
 									const albumAvailable = alb.tracks.some(isTrackAvailable);
+									const albPct = Math.round((albDl.progress || 0) * 100);
 									return (
 										<View
 											key={alb.key}
@@ -1586,15 +3592,27 @@ function MusicXApp() {
 													backgroundColor: isExpanded
 														? t.colors.surfaceContainer
 														: t.colors.surfaceContainerLow,
-													borderColor: isExpanded ? "#7B1FA2" : "transparent",
-													borderWidth: 1,
+													borderColor: isSelected
+														? t.colors.secondary
+														: isExpanded
+															? "#7B1FA2"
+															: "transparent",
+													borderWidth: isSelected ? 2 : 1,
 												},
 											]}
 										>
 											<Pressable
-												onPress={() => toggleAlbumExpand(alb.key)}
+												onPress={() => {
+													if (selectMode) {
+														toggleSelectAlbum(alb.key);
+														return;
+													}
+													toggleAlbumExpand(alb.key);
+												}}
 												onLongPress={
-													albDl.status === "done" || albDl.status === "partial"
+													!selectMode &&
+													(albDl.status === "done" ||
+														albDl.status === "partial")
 														? () =>
 																confirmRemoveDownload(
 																	alb.tracks.filter(
@@ -1608,7 +3626,7 @@ function MusicXApp() {
 													isExpanded
 														? styles.albumHeaderExpandedRow
 														: undefined,
-													{ opacity: albumAvailable ? 1 : 0.38 },
+													{ opacity: albumAvailable || selectMode ? 1 : 0.38 },
 												]}
 											>
 												<View
@@ -1619,6 +3637,33 @@ function MusicXApp() {
 													}
 												>
 													<FillCover uri={alb.coverUri} />
+													{selectMode && (
+														<View
+															style={[
+																styles.albumSelectBadge,
+																{
+																	borderColor: isSelected
+																		? t.colors.secondary
+																		: "#FFFFFF",
+																	backgroundColor: isSelected
+																		? t.colors.secondary
+																		: "rgba(18,15,23,0.7)",
+																},
+															]}
+														>
+															{isSelected && (
+																<Text
+																	style={{
+																		color: t.colors.onSecondary,
+																		fontSize: 13,
+																		fontWeight: "700",
+																	}}
+																>
+																	✓
+																</Text>
+															)}
+														</View>
+													)}
 												</View>
 												<View
 													style={{
@@ -1655,35 +3700,94 @@ function MusicXApp() {
 															{alb.artist} • {alb.tracks.length} songs
 														</Text>
 													</View>
-													{IS_NATIVE && (
-														<DownloadButton
-															state={albDl}
-															color={t.colors.secondary}
-															onPress={() => startDownload(alb.tracks)}
-														/>
-													)}
-													<View
-														style={[
-															styles.albumChevronCircle,
-															{
-																backgroundColor: t.colors.surfaceContainerHigh,
-															},
-														]}
-													>
-														{isExpanded ? (
-															<IconChevronUp
-																size={18}
+													{IS_NATIVE &&
+														!selectMode &&
+														albDl.status !== "done" && (
+															<DownloadButton
+																state={albDl}
 																color={t.colors.secondary}
-															/>
-														) : (
-															<IconChevronDown
-																size={18}
-																color={t.colors.onSurfaceVariant}
+																errorColor={t.colors.error}
+																onPress={() =>
+																	startDownload(alb.tracks, {
+																		batchKey: alb.key,
+																		label: alb.title,
+																	})
+																}
 															/>
 														)}
-													</View>
+													{!selectMode && (
+														<View
+															style={[
+																styles.albumChevronCircle,
+																{
+																	backgroundColor:
+																		t.colors.surfaceContainerHigh,
+																},
+															]}
+														>
+															{isExpanded ? (
+																<IconChevronUp
+																	size={18}
+																	color={t.colors.secondary}
+																/>
+															) : (
+																<IconChevronDown
+																	size={18}
+																	color={t.colors.onSurfaceVariant}
+																/>
+															)}
+														</View>
+													)}
 												</View>
 											</Pressable>
+
+											{IS_NATIVE &&
+												(albDl.status === "downloading" ||
+													albDl.status === "partial" ||
+													albDl.status === "error") && (
+													<View style={styles.albumDlEvolutionWrap}>
+														<Text
+															style={[
+																t.type.labelSmall,
+																styles.tabularText,
+																{
+																	color:
+																		albDl.status === "error"
+																			? t.colors.error
+																			: t.colors.secondary,
+																},
+															]}
+															numberOfLines={1}
+														>
+															{albDl.status === "downloading"
+																? `Downloading ${albDl.doneCount}/${albDl.totalCount} · ${albPct}%`
+																: albDl.status === "partial"
+																	? `${albDl.doneCount}/${albDl.totalCount} offline`
+																	: "Some songs failed · Tap to retry"}
+														</Text>
+														{albDl.status !== "error" && (
+															<View
+																style={[
+																	styles.trackDlBarTrack,
+																	{
+																		backgroundColor:
+																			t.colors.surfaceContainerHighest,
+																	},
+																]}
+															>
+																<View
+																	style={[
+																		styles.trackDlBarFill,
+																		{
+																			width: `${Math.max(4, albPct)}%`,
+																			backgroundColor: t.colors.secondary,
+																		},
+																	]}
+																/>
+															</View>
+														)}
+													</View>
+												)}
 
 											{isExpanded && (
 												<View
@@ -1745,11 +3849,40 @@ function MusicXApp() {
 								<Text
 									style={[
 										t.type.bodyMedium,
-										{ color: t.colors.onSurfaceVariant },
+										{ color: t.colors.onSurfaceVariant, flex: 1 },
 									]}
 								>
 									{audiobookTracks.length} audiobooks
 								</Text>
+								{IS_NATIVE && audiobookTracks.length > 0 && (
+									<Pressable
+										onPress={() => {
+											if (selectMode) exitSelectMode();
+											else setSelectMode(true);
+										}}
+										style={[
+											styles.tonalBtn,
+											{
+												backgroundColor: selectMode
+													? t.colors.secondary
+													: t.colors.surfaceContainerHigh,
+											},
+										]}
+									>
+										<Text
+											style={[
+												t.type.labelLarge,
+												{
+													color: selectMode
+														? t.colors.onSecondary
+														: t.colors.onSurface,
+												},
+											]}
+										>
+											{selectMode ? "Cancel" : "Select multiple"}
+										</Text>
+									</Pressable>
+								)}
 							</View>
 							{audiobookTracks.map((tr, i) =>
 								renderTrackRow(tr, i, audiobookTracks, false),
@@ -1863,11 +3996,40 @@ function MusicXApp() {
 										<Text
 											style={[
 												t.type.bodyMedium,
-												{ color: t.colors.onSurfaceVariant },
+												{ color: t.colors.onSurfaceVariant, flex: 1 },
 											]}
 										>
 											{videoTracks.length} videos
 										</Text>
+										{IS_NATIVE && videoTracks.length > 0 && (
+											<Pressable
+												onPress={() => {
+													if (selectMode) exitSelectMode();
+													else setSelectMode(true);
+												}}
+												style={[
+													styles.tonalBtn,
+													{
+														backgroundColor: selectMode
+															? t.colors.secondary
+															: t.colors.surfaceContainerHigh,
+													},
+												]}
+											>
+												<Text
+													style={[
+														t.type.labelLarge,
+														{
+															color: selectMode
+																? t.colors.onSecondary
+																: t.colors.onSurface,
+														},
+													]}
+												>
+													{selectMode ? "Cancel" : "Select multiple"}
+												</Text>
+											</Pressable>
+										)}
 									</View>
 									{(!searchQuery.trim() ||
 										"generali".includes(searchQuery.trim().toLowerCase())) && (
@@ -2300,6 +4462,234 @@ function MusicXApp() {
 								</View>
 							</View>
 
+							{/* Background Playback & Downloads Permissions (Android) */}
+							{IS_ANDROID && (
+								<View
+									style={[
+										styles.m3Card,
+										{ backgroundColor: t.colors.surfaceContainerLow },
+									]}
+								>
+									<View
+										style={{
+											flexDirection: "row",
+											justifyContent: "space-between",
+											alignItems: "center",
+											gap: 8,
+										}}
+									>
+										<Text
+											style={[t.type.titleLarge, { color: t.colors.onSurface }]}
+										>
+											Background Playback &amp; Downloads
+										</Text>
+										<View
+											style={[
+												styles.permBadge,
+												{
+													backgroundColor: bgPermissions.allGranted
+														? "rgba(0, 230, 118, 0.16)"
+														: "rgba(242, 184, 181, 0.16)",
+												},
+											]}
+										>
+											<Text
+												style={[
+													t.type.labelSmall,
+													{
+														color: bgPermissions.allGranted
+															? t.colors.secondary
+															: t.colors.error,
+														fontWeight: "600",
+													},
+												]}
+											>
+												{bgPermissions.allGranted ? "Ready" : "Action needed"}
+											</Text>
+										</View>
+									</View>
+									<Text
+										style={[
+											t.type.bodyMedium,
+											{
+												color: t.colors.onSurfaceVariant,
+												marginTop: 4,
+												marginBottom: 14,
+											},
+										]}
+									>
+										Allow notifications and unrestricted battery so songs keep
+										playing and albums keep downloading when the screen is off
+										or MusicX is in the background.
+									</Text>
+
+									<View style={{ gap: 8, marginBottom: 14 }}>
+										<Pressable
+											onPress={async () => {
+												const ok = await requestNotificationPermission();
+												if (!ok) await openAppNotificationSettings();
+												await refreshBgPermissions();
+											}}
+											style={[
+												styles.permRow,
+												{ backgroundColor: t.colors.surfaceContainer },
+											]}
+										>
+											<View style={{ flex: 1, paddingRight: 10 }}>
+												<Text
+													style={[
+														t.type.titleMedium,
+														{ color: t.colors.onSurface },
+													]}
+												>
+													Notifications
+												</Text>
+												<Text
+													style={[
+														t.type.bodyMedium,
+														{ color: t.colors.onSurfaceVariant },
+													]}
+												>
+													Keeps media controls &amp; background download service
+													active
+												</Text>
+											</View>
+											<Text
+												style={[
+													t.type.labelLarge,
+													{
+														color: bgPermissions.notificationsGranted
+															? t.colors.secondary
+															: t.colors.error,
+													},
+												]}
+											>
+												{bgPermissions.notificationsGranted
+													? "Granted"
+													: "Allow"}
+											</Text>
+										</Pressable>
+
+										<Pressable
+											onPress={async () => {
+												await requestBatteryOptimizationExemption();
+												await refreshBgPermissions();
+											}}
+											style={[
+												styles.permRow,
+												{ backgroundColor: t.colors.surfaceContainer },
+											]}
+										>
+											<View style={{ flex: 1, paddingRight: 10 }}>
+												<Text
+													style={[
+														t.type.titleMedium,
+														{ color: t.colors.onSurface },
+													]}
+												>
+													Unrestricted Battery
+												</Text>
+												<Text
+													style={[
+														t.type.bodyMedium,
+														{ color: t.colors.onSurfaceVariant },
+													]}
+												>
+													Prevents Android from stopping audio or downloads in
+													background
+												</Text>
+											</View>
+											<Text
+												style={[
+													t.type.labelLarge,
+													{
+														color: bgPermissions.batteryOptimizationIgnored
+															? t.colors.secondary
+															: t.colors.error,
+													},
+												]}
+											>
+												{bgPermissions.batteryOptimizationIgnored
+													? "Unrestricted"
+													: "Allow"}
+											</Text>
+										</Pressable>
+
+										{bgPermissions.backgroundRestricted && (
+											<Pressable
+												onPress={openBackgroundAppSettings}
+												style={[
+													styles.permRow,
+													{ backgroundColor: t.colors.surfaceContainer },
+												]}
+											>
+												<View style={{ flex: 1, paddingRight: 10 }}>
+													<Text
+														style={[
+															t.type.titleMedium,
+															{ color: t.colors.onSurface },
+														]}
+													>
+														Background Activity Restricted
+													</Text>
+													<Text
+														style={[
+															t.type.bodyMedium,
+															{ color: t.colors.onSurfaceVariant },
+														]}
+													>
+														Android is restricting MusicX in the background. Tap
+														to open App Settings.
+													</Text>
+												</View>
+												<Text
+													style={[t.type.labelLarge, { color: t.colors.error }]}
+												>
+													Fix
+												</Text>
+											</Pressable>
+										)}
+									</View>
+
+									<View style={styles.wrapRow}>
+										{!bgPermissions.allGranted && (
+											<Pressable
+												onPress={handleRequestAllBgPermissions}
+												style={[
+													styles.tonalBtn,
+													{ backgroundColor: t.colors.secondary },
+												]}
+											>
+												<Text
+													style={[
+														t.type.labelLarge,
+														{ color: t.colors.onSecondary },
+													]}
+												>
+													Allow All Background Permissions
+												</Text>
+											</Pressable>
+										)}
+										<Pressable
+											onPress={openBackgroundAppSettings}
+											style={[
+												styles.tonalBtn,
+												{ backgroundColor: t.colors.surfaceContainerHigh },
+											]}
+										>
+											<Text
+												style={[
+													t.type.labelLarge,
+													{ color: t.colors.onSurface },
+												]}
+											>
+												App Settings
+											</Text>
+										</Pressable>
+									</View>
+								</View>
+							)}
+
 							{/* Offline downloads */}
 							{IS_NATIVE && (
 								<View
@@ -2324,10 +4714,49 @@ function MusicXApp() {
 										]}
 									>
 										{downloadedCount === 0
-											? "Nothing downloaded yet. Use the download button on an album, audiobook or video to keep it offline."
-											: `${downloadedCount} ${downloadedCount === 1 ? "item" : "items"} · ${downloadedSizeMb} MB on this device. Long-press an album, audiobook or video to remove it.`}
+											? "Nothing downloaded yet. Use the download button on any album, song, audiobook or video, or use Select to download multiple at once."
+											: `${downloadedCount} ${downloadedCount === 1 ? "item" : "items"} · ${downloadedSizeMb} MB on this device. Long-press an album, song, audiobook or video to remove it.`}
+										{downloadSummary.pendingCount > 0
+											? `\nActive: ${downloadSummary.downloadingCount} downloading, ${downloadSummary.queuedCount} queued.`
+											: ""}
 									</Text>
 									<View style={styles.wrapRow}>
+										{downloadSummary.errorCount > 0 && (
+											<Pressable
+												onPress={() => {
+													ensureDownloadPermissions();
+													retryFailedDownloads();
+												}}
+												style={[
+													styles.tonalBtn,
+													{ backgroundColor: t.colors.secondary },
+												]}
+											>
+												<Text
+													style={[
+														t.type.labelLarge,
+														{ color: t.colors.onSecondary },
+													]}
+												>
+													Retry failed ({downloadSummary.errorCount})
+												</Text>
+											</Pressable>
+										)}
+										{downloadSummary.pendingCount > 0 && (
+											<Pressable
+												onPress={() => cancelAllDownloads()}
+												style={[
+													styles.tonalBtn,
+													{ backgroundColor: t.colors.surfaceContainerHigh },
+												]}
+											>
+												<Text
+													style={[t.type.labelLarge, { color: t.colors.error }]}
+												>
+													Cancel active downloads
+												</Text>
+											</Pressable>
+										)}
 										{downloadedCount > 0 && (
 											<Pressable
 												onPress={() =>
@@ -2476,6 +4905,7 @@ function MusicXApp() {
 									setOpenVideoFolder(null);
 									setOpenVideoFolderTracks([]);
 								}
+								if (selectMode) exitSelectMode();
 								setActiveTab(item.key);
 							}}
 							android_ripple={null}
@@ -2519,191 +4949,733 @@ function MusicXApp() {
 				})}
 			</View>
 
-			{/* Ultra-Minimalist M3 Full Now Playing Modal */}
+			{/* Ultra-Minimalist M3 Full Now Playing Modal (with Apple Music-style Live Lyrics) */}
 			<Modal
 				visible={nowPlayingOpen}
 				animationType="slide"
 				transparent={false}
-				onRequestClose={() => setNowPlayingOpen(false)}
+				statusBarTranslucent
+				navigationBarTranslucent
+				onRequestClose={() => {
+					if (lyricsMode) setLyricsMode(false);
+					else setNowPlayingOpen(false);
+				}}
 			>
-				<SafeAreaView
+				<View
 					style={[styles.npContainer, { backgroundColor: t.colors.background }]}
 				>
-					<NowPlayingGradient />
-					<View style={styles.npTopBar}>
-						<Pressable
-							onPress={() => setNowPlayingOpen(false)}
-							style={styles.iconTouch}
-						>
-							<IconChevronDown size={28} color={t.colors.onSurface} />
-						</Pressable>
-					</View>
-
-					<View style={styles.npBody}>
-						<View style={styles.npCoverWrap}>
-							<CoverImage
-								uri={currentTrack?.coverUri}
-								size={npCoverSize}
-								borderRadius={24}
-								t={t}
+					{/* Ambient Backdrop: Blurred Album Art in Apple Music Lyrics Mode, M3 Purple Glow otherwise */}
+					{lyricsMode &&
+					currentTrack?.coverUri &&
+					!currentTrack.coverUri.startsWith("data:") ? (
+						<View pointerEvents="none" style={StyleSheet.absoluteFill}>
+							<Image
+								source={{ uri: absoluteUrl(currentTrack.coverUri) }}
+								style={StyleSheet.absoluteFill}
+								contentFit="cover"
+								blurRadius={55}
+								cachePolicy="memory-disk"
 							/>
+							<View style={styles.lyricsAmbientScrim} />
 						</View>
+					) : (
+						<NowPlayingGradient />
+					)}
 
-						<View style={styles.npMetaRow}>
-							<View style={{ flex: 1, paddingRight: 12 }}>
-								<Text
-									style={[
-										t.type.headlineSmall,
-										{ color: t.colors.onSurface, fontWeight: "600" },
-									]}
-									numberOfLines={1}
-								>
-									{currentTrack?.title || "No Track Selected"}
-								</Text>
-								<Text
-									style={[
-										t.type.bodyLarge,
-										{ color: t.colors.onSurfaceVariant, marginTop: 2 },
-									]}
-									numberOfLines={1}
-								>
-									{currentTrack?.artist || currentTrack?.album || ""}
-								</Text>
-							</View>
-							<Pressable
-								onPress={() => handleToggleFavorite(currentTrack)}
-								style={styles.iconTouch}
-								hitSlop={8}
-							>
-								<IconHeart
-									size={26}
-									color={
-										currentTrack?.favorite
-											? t.colors.secondary
-											: t.colors.onSurfaceVariant
-									}
-									filled={Boolean(currentTrack?.favorite)}
-								/>
-							</Pressable>
-						</View>
-
-						{/* Hairline scrubber: tap anywhere on the bar to seek */}
-						<View style={{ marginTop: 22 }}>
-							<Pressable
-								onLayout={(e) => {
-									const w = e.nativeEvent.layout.width;
-									if (w > 10) setScrubberWidth(w);
-								}}
-								onPress={(e) => {
-									const locX = e.nativeEvent.locationX;
-									if (
-										Number.isFinite(locX) &&
-										scrubberWidth > 10 &&
-										durationSec > 0
-									) {
-										const ratio = Math.max(
-											0,
-											Math.min(1, locX / scrubberWidth),
-										);
-										seekToSeconds(durationSec * ratio);
-									}
-								}}
-								style={styles.npScrubberHitbox}
-							>
-								<View style={styles.npProgressTrack}>
-									<View
-										style={{
-											width: `${progressPct}%`,
-											height: "100%",
-											backgroundColor: t.colors.secondary,
-										}}
-									/>
-								</View>
-								<View
-									pointerEvents="none"
-									style={[
-										styles.npProgressThumb,
-										{
-											left: `${progressPct}%`,
-											backgroundColor: t.colors.secondary,
-										},
-									]}
-								/>
-							</Pressable>
-							<View style={styles.npTimeRow}>
-								<Text
-									style={[
-										t.type.labelSmall,
-										{ color: t.colors.onSurfaceVariant },
-									]}
-								>
-									{formatTime(currentTimeSec)}
-								</Text>
-								<Text
-									style={[
-										t.type.labelSmall,
-										{ color: t.colors.onSurfaceVariant },
-									]}
-								>
-									-{formatTime(Math.max(0, durationSec - currentTimeSec))}
-								</Text>
-							</View>
-						</View>
-
-						{/* Three controls only */}
-						<View style={styles.npTransport}>
-							<Pressable
-								onPress={() => playNextTrack(-1)}
-								style={styles.npSkip}
-								hitSlop={8}
-							>
-								<IconPrev size={28} color={t.colors.onSurfaceVariant} />
-							</Pressable>
-							<Pressable
-								onPress={togglePlayPause}
-								style={({ pressed }) => [
-									styles.npHeroPlay,
-									{
-										backgroundColor: t.colors.onSurface,
-										transform: [{ scale: pressed ? 0.94 : 1 }],
-									},
+					{lyricsMode ? (
+						/* ==============================================================
+						   APPLE MUSIC-STYLE LIVE LYRICS EXPERIENCE
+						   ============================================================== */
+						<View style={styles.lyricsScreen}>
+							{/* Compact Top Header with Cover, Track Title, Artist, Heart & Close */}
+							<View
+								style={[
+									styles.lyricsTopHeader,
+									{ paddingTop: insets.top + 10 },
 								]}
 							>
-								{isPlaying ? (
-									<IconPause size={30} color={t.colors.background} />
-								) : (
-									<IconPlay size={30} color={t.colors.background} />
-								)}
-							</Pressable>
-							<Pressable
-								onPress={() => playNextTrack(1)}
-								style={styles.npSkip}
-								hitSlop={8}
-							>
-								<IconNext size={28} color={t.colors.onSurfaceVariant} />
-							</Pressable>
-						</View>
-
-						{/* Audiobook: one quiet line with the current real chapter; list on demand */}
-						{activeChapter && (
-							<Pressable
-								onPress={() => setChaptersOpen(true)}
-								style={styles.npChapterPill}
-							>
-								<Text
-									style={[
-										t.type.bodyMedium,
-										{ color: t.colors.onSurfaceVariant, flexShrink: 1 },
-									]}
-									numberOfLines={1}
+								<CoverImage
+									uri={currentTrack?.coverUri}
+									size={46}
+									borderRadius={10}
+									t={t}
+								/>
+								<View style={{ flex: 1, marginHorizontal: 12 }}>
+									<Text
+										style={[
+											t.type.titleMedium,
+											{ color: "#FFFFFF", fontWeight: "700" },
+										]}
+										numberOfLines={1}
+									>
+										{currentTrack?.title || "No Track Selected"}
+									</Text>
+									<Text
+										style={[
+											t.type.bodyMedium,
+											{ color: "rgba(255, 255, 255, 0.68)", marginTop: 1 },
+										]}
+										numberOfLines={1}
+									>
+										{currentTrack?.artist || currentTrack?.album || ""}
+									</Text>
+								</View>
+								<Pressable
+									onPress={() => handleToggleFavorite(currentTrack)}
+									style={styles.iconTouch}
+									hitSlop={8}
 								>
-									{activeChapter.idx + 1} / {currentTrack.chapters.length} ·{" "}
-									{activeChapter.title}
+									<IconHeart
+										size={22}
+										color={
+											currentTrack?.favorite
+												? t.colors.secondary
+												: "rgba(255, 255, 255, 0.72)"
+										}
+										filled={Boolean(currentTrack?.favorite)}
+									/>
+								</Pressable>
+								<Pressable
+									onPress={() => {
+										setLyricsMode(false);
+										setNowPlayingOpen(false);
+									}}
+									style={styles.iconTouch}
+									hitSlop={8}
+								>
+									<IconChevronDown
+										size={26}
+										color="rgba(255, 255, 255, 0.85)"
+									/>
+								</Pressable>
+							</View>
+
+							{/* Kinetic Lyrics Stage */}
+							<View
+								style={styles.lyricsStage}
+								onLayout={(e) => {
+									const h = e.nativeEvent.layout.height;
+									if (h > 40) lyricsViewportHeightRef.current = h;
+								}}
+							>
+								{lyricsState.status === "loading" ? (
+									<View style={styles.lyricsCenterState}>
+										<ActivityIndicator size="large" color="#FFFFFF" />
+										<Text style={styles.lyricsStateText}>
+											Downloading lyrics…
+										</Text>
+									</View>
+								) : lyricsState.status === "error" ||
+									!lyricsState.data?.found ? (
+									<View style={styles.lyricsCenterState}>
+										<IconLyrics size={44} color="rgba(255, 255, 255, 0.45)" />
+										<Text style={styles.lyricsStateTitle}>
+											Lyrics Unavailable
+										</Text>
+										<Text style={styles.lyricsStateSub}>
+											We couldn't find lyrics for "{currentTrack?.title}" right
+											now.
+										</Text>
+										<Pressable
+											onPress={() =>
+												loadLyricsForTrack(currentTrack, { refresh: true })
+											}
+											style={styles.lyricsRetryBtn}
+										>
+											<Text style={styles.lyricsRetryText}>Try Again</Text>
+										</Pressable>
+									</View>
+								) : lyricsState.data.instrumental ? (
+									<View style={styles.lyricsCenterState}>
+										<InstrumentalDots />
+										<Text style={styles.lyricsStateTitle}>Instrumental</Text>
+										<Text style={styles.lyricsStateSub}>
+											Enjoy the music — this track has no vocals.
+										</Text>
+									</View>
+								) : lyricsState.data.synced &&
+									lyricsState.data.lines.length > 0 ? (
+									<ScrollView
+										ref={lyricsScrollRef}
+										showsVerticalScrollIndicator={false}
+										contentContainerStyle={styles.lyricsScrollContent}
+										onScrollBeginDrag={handleLyricsUserScrollBegin}
+										onScrollEndDrag={handleLyricsUserScrollEnd}
+										onMomentumScrollEnd={handleLyricsUserScrollEnd}
+									>
+										{showPreSongDots && (
+											<View style={styles.lyricsLineWrap}>
+												<InstrumentalDots />
+											</View>
+										)}
+										{syncedLyricItems.map((line) => {
+											const idx = line.idx;
+											const isActive = idx === activeLyricIndex;
+											const isPast =
+												activeLyricIndex >= 0 && idx < activeLyricIndex;
+											const isInstrumentalBreak = !line.text;
+											return (
+												<Pressable
+													key={line.key}
+													onLayout={(e) => {
+														lyricsLineOffsetsRef.current[idx] = {
+															y: e.nativeEvent.layout.y,
+															height: e.nativeEvent.layout.height,
+														};
+													}}
+													onPress={() => {
+														lyricsUserScrollingRef.current = false;
+														lastScrolledLyricRef.current = -1;
+														seekToSeconds(line.timeSec);
+														if (!isPlaying) togglePlayPause();
+													}}
+													style={({ pressed }) => [
+														styles.lyricsLineWrap,
+														pressed && { opacity: 0.75 },
+													]}
+												>
+													{isInstrumentalBreak ? (
+														isActive ? (
+															<InstrumentalDots />
+														) : (
+															<View style={{ height: 14 }} />
+														)
+													) : (
+														<Text
+															style={[
+																styles.lyricLineText,
+																isActive
+																	? styles.lyricLineActive
+																	: isPast
+																		? styles.lyricLinePast
+																		: styles.lyricLineUpcoming,
+															]}
+														>
+															{line.text}
+														</Text>
+													)}
+												</Pressable>
+											);
+										})}
+										<Text style={styles.lyricsSourceCredit}>
+											Synced lyrics · Tap any line to jump
+										</Text>
+									</ScrollView>
+								) : (
+									<ScrollView
+										ref={lyricsScrollRef}
+										showsVerticalScrollIndicator={false}
+										contentContainerStyle={styles.lyricsScrollContent}
+									>
+										{plainLyricItems.map((item) =>
+											item.text ? (
+												<View key={item.key} style={styles.lyricsLineWrap}>
+													<Text style={styles.lyricLinePlain}>{item.text}</Text>
+												</View>
+											) : (
+												<View key={item.key} style={{ height: 18 }} />
+											),
+										)}
+										<Text style={styles.lyricsSourceCredit}>
+											Lyrics · Scroll to read
+										</Text>
+									</ScrollView>
+								)}
+							</View>
+
+							{/* Compact Floating Bottom Controls — fills all the way to phone bottom edge */}
+							<View
+								style={[
+									styles.lyricsBottomBar,
+									{ paddingBottom: Math.max(insets.bottom, 12) + 14 },
+								]}
+							>
+								<Pressable
+									onLayout={(e) => {
+										const w = e.nativeEvent.layout.width;
+										if (w > 10) setScrubberWidth(w);
+									}}
+									onPress={(e) => {
+										const locX = e.nativeEvent.locationX;
+										if (
+											Number.isFinite(locX) &&
+											scrubberWidth > 10 &&
+											durationSec > 0
+										) {
+											const ratio = Math.max(
+												0,
+												Math.min(1, locX / scrubberWidth),
+											);
+											seekToSeconds(durationSec * ratio);
+										}
+									}}
+									style={styles.npScrubberHitbox}
+								>
+									<View style={styles.npProgressTrack}>
+										<View
+											style={{
+												width: `${progressPct}%`,
+												height: "100%",
+												backgroundColor: "#FFFFFF",
+											}}
+										/>
+									</View>
+									<View
+										pointerEvents="none"
+										style={[
+											styles.npProgressThumb,
+											{
+												left: `${progressPct}%`,
+												backgroundColor: "#FFFFFF",
+											},
+										]}
+									/>
+								</Pressable>
+								<View style={styles.npTimeRow}>
+									<Text
+										style={[
+											t.type.labelSmall,
+											{ color: "rgba(255, 255, 255, 0.65)" },
+										]}
+									>
+										{formatTime(currentTimeSec)}
+									</Text>
+									<Text
+										style={[
+											t.type.labelSmall,
+											{ color: "rgba(255, 255, 255, 0.65)" },
+										]}
+									>
+										-{formatTime(Math.max(0, durationSec - currentTimeSec))}
+									</Text>
+								</View>
+
+								<View style={styles.lyricsTransportRow}>
+									<Pressable
+										onPress={() => setLyricsMode(false)}
+										style={[styles.npBottomPillBtn, styles.npBottomPillActive]}
+										hitSlop={8}
+										accessibilityLabel="Hide lyrics"
+									>
+										<IconLyrics size={20} color="#120F17" filled />
+									</Pressable>
+
+									<View style={styles.lyricsTransportCenter}>
+										<Pressable
+											onPress={() => playNextTrack(-1)}
+											style={styles.npSkip}
+											hitSlop={8}
+										>
+											<IconPrev size={26} color="rgba(255, 255, 255, 0.88)" />
+										</Pressable>
+										<Pressable
+											onPress={togglePlayPause}
+											style={({ pressed }) => [
+												styles.lyricsPlayBtn,
+												{ transform: [{ scale: pressed ? 0.94 : 1 }] },
+											]}
+										>
+											{isPlaying ? (
+												<IconPause size={26} color="#120F17" />
+											) : (
+												<IconPlay size={26} color="#120F17" />
+											)}
+										</Pressable>
+										<Pressable
+											onPress={() => playNextTrack(1)}
+											style={styles.npSkip}
+											hitSlop={8}
+										>
+											<IconNext size={26} color="rgba(255, 255, 255, 0.88)" />
+										</Pressable>
+									</View>
+
+									<Pressable
+										onPress={() => setAddToPlaylistTrack(currentTrack)}
+										style={styles.npBottomPillBtn}
+										hitSlop={8}
+										accessibilityLabel="Add to playlist"
+									>
+										<IconPlaylistAdd
+											size={20}
+											color="rgba(255, 255, 255, 0.85)"
+										/>
+									</Pressable>
+								</View>
+							</View>
+						</View>
+					) : (
+						/* ==============================================================
+						   STANDARD MINIMALIST NOW PLAYING SCREEN
+						   ============================================================== */
+						<>
+							<View style={[styles.npTopBar, { paddingTop: insets.top + 8 }]}>
+								<Pressable
+									onPress={() => setNowPlayingOpen(false)}
+									style={styles.iconTouch}
+								>
+									<IconChevronDown size={28} color={t.colors.onSurface} />
+								</Pressable>
+							</View>
+
+							<View
+								style={[
+									styles.npBody,
+									{ paddingBottom: Math.max(insets.bottom, 16) + 20 },
+								]}
+							>
+								<View style={styles.npCoverWrap}>
+									<CoverImage
+										uri={currentTrack?.coverUri}
+										size={npCoverSize}
+										borderRadius={24}
+										t={t}
+									/>
+								</View>
+
+								<View style={styles.npMetaRow}>
+									<View style={{ flex: 1, paddingRight: 12 }}>
+										<Text
+											style={[
+												t.type.headlineSmall,
+												{ color: t.colors.onSurface, fontWeight: "600" },
+											]}
+											numberOfLines={1}
+										>
+											{currentTrack?.title || "No Track Selected"}
+										</Text>
+										<Text
+											style={[
+												t.type.bodyLarge,
+												{ color: t.colors.onSurfaceVariant, marginTop: 2 },
+											]}
+											numberOfLines={1}
+										>
+											{currentTrack?.artist || currentTrack?.album || ""}
+										</Text>
+									</View>
+									<Pressable
+										onPress={() => handleToggleFavorite(currentTrack)}
+										style={styles.iconTouch}
+										hitSlop={8}
+									>
+										<IconHeart
+											size={26}
+											color={
+												currentTrack?.favorite
+													? t.colors.secondary
+													: t.colors.onSurfaceVariant
+											}
+											filled={Boolean(currentTrack?.favorite)}
+										/>
+									</Pressable>
+								</View>
+
+								{/* Hairline scrubber: tap anywhere on the bar to seek */}
+								<View style={{ marginTop: 22 }}>
+									<Pressable
+										onLayout={(e) => {
+											const w = e.nativeEvent.layout.width;
+											if (w > 10) setScrubberWidth(w);
+										}}
+										onPress={(e) => {
+											const locX = e.nativeEvent.locationX;
+											if (
+												Number.isFinite(locX) &&
+												scrubberWidth > 10 &&
+												durationSec > 0
+											) {
+												const ratio = Math.max(
+													0,
+													Math.min(1, locX / scrubberWidth),
+												);
+												seekToSeconds(durationSec * ratio);
+											}
+										}}
+										style={styles.npScrubberHitbox}
+									>
+										<View style={styles.npProgressTrack}>
+											<View
+												style={{
+													width: `${progressPct}%`,
+													height: "100%",
+													backgroundColor: t.colors.secondary,
+												}}
+											/>
+										</View>
+										<View
+											pointerEvents="none"
+											style={[
+												styles.npProgressThumb,
+												{
+													left: `${progressPct}%`,
+													backgroundColor: t.colors.secondary,
+												},
+											]}
+										/>
+									</Pressable>
+									<View style={styles.npTimeRow}>
+										<Text
+											style={[
+												t.type.labelSmall,
+												{ color: t.colors.onSurfaceVariant },
+											]}
+										>
+											{formatTime(currentTimeSec)}
+										</Text>
+										<Text
+											style={[
+												t.type.labelSmall,
+												{ color: t.colors.onSurfaceVariant },
+											]}
+										>
+											-{formatTime(Math.max(0, durationSec - currentTimeSec))}
+										</Text>
+									</View>
+								</View>
+
+								{/* Transport controls */}
+								<View style={styles.npTransport}>
+									<Pressable
+										onPress={() => playNextTrack(-1)}
+										style={styles.npSkip}
+										hitSlop={8}
+									>
+										<IconPrev size={28} color={t.colors.onSurfaceVariant} />
+									</Pressable>
+									<Pressable
+										onPress={togglePlayPause}
+										style={({ pressed }) => [
+											styles.npHeroPlay,
+											{
+												backgroundColor: t.colors.onSurface,
+												transform: [{ scale: pressed ? 0.94 : 1 }],
+											},
+										]}
+									>
+										{isPlaying ? (
+											<IconPause size={30} color={t.colors.background} />
+										) : (
+											<IconPlay size={30} color={t.colors.background} />
+										)}
+									</Pressable>
+									<Pressable
+										onPress={() => playNextTrack(1)}
+										style={styles.npSkip}
+										hitSlop={8}
+									>
+										<IconNext size={28} color={t.colors.onSurfaceVariant} />
+									</Pressable>
+								</View>
+
+								{/* Music actions: Apple Music-style Lyrics button + Add to Playlist */}
+								{isCurrentTrackMusic && (
+									<View style={styles.npBottomActions}>
+										<Pressable
+											onPress={() => setLyricsMode(true)}
+											style={({ pressed }) => [
+												styles.npActionChip,
+												{ opacity: pressed ? 0.75 : 1 },
+											]}
+											accessibilityLabel="Show Lyrics"
+										>
+											<IconLyrics size={19} color={t.colors.onSurface} />
+											<Text
+												style={[
+													t.type.labelLarge,
+													{ color: t.colors.onSurface },
+												]}
+											>
+												Lyrics
+											</Text>
+										</Pressable>
+
+										<Pressable
+											onPress={() => setAddToPlaylistTrack(currentTrack)}
+											style={({ pressed }) => [
+												styles.npActionChip,
+												{ opacity: pressed ? 0.75 : 1 },
+											]}
+											accessibilityLabel="Add to Playlist"
+										>
+											<IconPlaylistAdd size={19} color={t.colors.onSurface} />
+											<Text
+												style={[
+													t.type.labelLarge,
+													{ color: t.colors.onSurface },
+												]}
+											>
+												Add to Playlist
+											</Text>
+										</Pressable>
+									</View>
+								)}
+
+								{/* Audiobook: one quiet line with the current real chapter; list on demand */}
+								{activeChapter && (
+									<Pressable
+										onPress={() => setChaptersOpen(true)}
+										style={styles.npChapterPill}
+									>
+										<Text
+											style={[
+												t.type.bodyMedium,
+												{ color: t.colors.onSurfaceVariant, flexShrink: 1 },
+											]}
+											numberOfLines={1}
+										>
+											{activeChapter.idx + 1} / {currentTrack.chapters.length} ·{" "}
+											{activeChapter.title}
+										</Text>
+										<IconChevronUp
+											size={16}
+											color={t.colors.onSurfaceVariant}
+										/>
+									</Pressable>
+								)}
+							</View>
+						</>
+					)}
+
+					{/* Quick "Add to Playlist" Bottom Sheet (nested inside Now Playing so it opens on top) */}
+					<Modal
+						visible={Boolean(addToPlaylistTrack)}
+						transparent
+						animationType="slide"
+						onRequestClose={() => setAddToPlaylistTrack(null)}
+					>
+						<Pressable
+							style={styles.sheetScrim}
+							onPress={() => setAddToPlaylistTrack(null)}
+						/>
+						<View
+							style={[
+								styles.chapterSheet,
+								{ backgroundColor: t.colors.surfaceContainer },
+							]}
+						>
+							<View style={styles.sheetHandle} />
+							<View style={styles.addSheetHeader}>
+								<Text
+									style={[t.type.titleLarge, { color: t.colors.onSurface }]}
+								>
+									Add to Playlist
 								</Text>
-								<IconChevronUp size={16} color={t.colors.onSurfaceVariant} />
-							</Pressable>
-						)}
-					</View>
+								<Pressable
+									onPress={() => {
+										const trackId = addToPlaylistTrack?.id;
+										setAddToPlaylistTrack(null);
+										setNowPlayingOpen(false);
+										setLyricsMode(false);
+										setActiveTab("musics");
+										setMusicsSubTab("playlists");
+										openCreatePlaylistModal(trackId ? [trackId] : []);
+									}}
+									style={[
+										styles.tonalBtn,
+										{ backgroundColor: t.colors.secondary },
+									]}
+								>
+									<Text
+										style={[
+											t.type.labelLarge,
+											{ color: t.colors.onSecondary, fontWeight: "600" },
+										]}
+									>
+										+ New Playlist
+									</Text>
+								</Pressable>
+							</View>
+							<ScrollView style={{ maxHeight: 340 }}>
+								{playlists.length === 0 ? (
+									<Text
+										style={[
+											t.type.bodyMedium,
+											{
+												color: t.colors.onSurfaceVariant,
+												textAlign: "center",
+												paddingVertical: 24,
+											},
+										]}
+									>
+										No playlists yet. Tap "+ New Playlist" to create one with
+										this song.
+									</Text>
+								) : (
+									playlists.map((pl) => {
+										const inPl =
+											addToPlaylistTrack &&
+											(pl.trackIds || []).includes(addToPlaylistTrack.id);
+										const plTracks = (pl.trackIds || [])
+											.map((id) => tracksById.get(id))
+											.filter(Boolean);
+										return (
+											<Pressable
+												key={pl.id}
+												onPress={() =>
+													handleToggleTrackInPlaylist(pl, addToPlaylistTrack)
+												}
+												style={styles.addSheetRow}
+											>
+												<PlaylistCover
+													tracks={plTracks}
+													size={44}
+													borderRadius={10}
+													t={t}
+												/>
+												<View style={{ flex: 1, paddingHorizontal: 12 }}>
+													<Text
+														style={[
+															t.type.titleMedium,
+															{ color: t.colors.onSurface },
+														]}
+														numberOfLines={1}
+													>
+														{pl.name}
+													</Text>
+													<Text
+														style={[
+															t.type.labelSmall,
+															{ color: t.colors.onSurfaceVariant },
+														]}
+													>
+														{plTracks.length}{" "}
+														{plTracks.length === 1 ? "song" : "songs"}
+													</Text>
+												</View>
+												<View
+													style={[
+														styles.selectCheckbox,
+														{
+															marginRight: 0,
+															borderColor: inPl
+																? t.colors.secondary
+																: t.colors.outline,
+															backgroundColor: inPl
+																? t.colors.secondary
+																: "transparent",
+														},
+													]}
+												>
+													{inPl && (
+														<Text
+															style={{
+																color: t.colors.onSecondary,
+																fontSize: 12,
+																fontWeight: "700",
+															}}
+														>
+															✓
+														</Text>
+													)}
+												</View>
+											</Pressable>
+										);
+									})
+								)}
+							</ScrollView>
+						</View>
+					</Modal>
 
 					{/* Chapter list sheet (only opened on demand) */}
 					<Modal
@@ -2765,7 +5737,7 @@ function MusicXApp() {
 							</ScrollView>
 						</View>
 					</Modal>
-				</SafeAreaView>
+				</View>
 			</Modal>
 			{/* PIN Modal for Protected Video Folders */}
 			<Modal
@@ -2899,6 +5871,161 @@ function MusicXApp() {
 					</View>
 				</View>
 			</Modal>
+
+			{/* Android Background Permissions Modal */}
+			{IS_ANDROID && (
+				<Modal
+					visible={bgPermModalOpen}
+					transparent
+					animationType="fade"
+					onRequestClose={() => {
+						setBgPermModalOpen(false);
+						setBackgroundPromptDismissed(true);
+					}}
+				>
+					<View style={styles.pinBackdrop}>
+						<View
+							style={[
+								styles.bgPermCard,
+								{
+									backgroundColor: t.colors.surfaceContainer,
+									borderColor: t.colors.outlineVariant,
+								},
+							]}
+						>
+							<View style={styles.pinBadge}>
+								<IconMusics size={22} color="#00E676" />
+							</View>
+							<Text
+								style={[
+									t.type.titleLarge,
+									{
+										color: t.colors.onSurface,
+										marginTop: 12,
+										textAlign: "center",
+									},
+								]}
+							>
+								Enable Background Playback &amp; Downloads
+							</Text>
+							<Text
+								style={[
+									t.type.bodyMedium,
+									{
+										color: t.colors.onSurfaceVariant,
+										marginTop: 8,
+										textAlign: "center",
+									},
+								]}
+							>
+								To keep songs playing with the screen off and let albums
+								download in the background, allow MusicX to post notifications
+								and run without battery restrictions.
+							</Text>
+
+							<View style={{ width: "100%", gap: 8, marginTop: 18 }}>
+								<View
+									style={[
+										styles.permRow,
+										{ backgroundColor: t.colors.surfaceContainerLow },
+									]}
+								>
+									<Text
+										style={[
+											t.type.bodyMedium,
+											{ color: t.colors.onSurface, flex: 1 },
+										]}
+									>
+										Notifications (media &amp; downloads)
+									</Text>
+									<Text
+										style={[
+											t.type.labelLarge,
+											{
+												color: bgPermissions.notificationsGranted
+													? t.colors.secondary
+													: t.colors.error,
+											},
+										]}
+									>
+										{bgPermissions.notificationsGranted
+											? "✓ Granted"
+											: "Needed"}
+									</Text>
+								</View>
+								<View
+									style={[
+										styles.permRow,
+										{ backgroundColor: t.colors.surfaceContainerLow },
+									]}
+								>
+									<Text
+										style={[
+											t.type.bodyMedium,
+											{ color: t.colors.onSurface, flex: 1 },
+										]}
+									>
+										Unrestricted background battery
+									</Text>
+									<Text
+										style={[
+											t.type.labelLarge,
+											{
+												color: bgPermissions.batteryOptimizationIgnored
+													? t.colors.secondary
+													: t.colors.error,
+											},
+										]}
+									>
+										{bgPermissions.batteryOptimizationIgnored
+											? "✓ Granted"
+											: "Needed"}
+									</Text>
+								</View>
+							</View>
+
+							<Pressable
+								onPress={handleRequestAllBgPermissions}
+								style={[
+									styles.tonalBtn,
+									{
+										backgroundColor: t.colors.secondary,
+										width: "100%",
+										alignItems: "center",
+										paddingVertical: 12,
+										marginTop: 20,
+									},
+								]}
+							>
+								<Text
+									style={[
+										t.type.labelLarge,
+										{ color: t.colors.onSecondary, fontWeight: "600" },
+									]}
+								>
+									Allow Background Running
+								</Text>
+							</Pressable>
+							<Pressable
+								onPress={() => {
+									setBgPermModalOpen(false);
+									setBackgroundPromptDismissed(true);
+								}}
+								style={styles.pinCancelBtn}
+							>
+								<Text
+									style={[
+										t.type.labelLarge,
+										{ color: t.colors.onSurfaceVariant },
+									]}
+								>
+									Not now
+								</Text>
+							</Pressable>
+						</View>
+					</View>
+				</Modal>
+			)}
 
 			{/* User Annual Listening Stats Modal (Big Google Sans Numbers + Top 3 Artists) */}
 			<Modal
@@ -3276,6 +6403,233 @@ function MusicXApp() {
 									: `Jan 1 – Dec 31, ${yearlyStats?.year || selectedStatsYear} • Historical archive • Synced`}
 							</Text>
 						</ScrollView>
+					</View>
+				</View>
+			</Modal>
+
+			{/* Create / Edit Playlist & Add Songs Modal */}
+			<Modal
+				visible={playlistModal.open}
+				transparent
+				animationType="slide"
+				onRequestClose={closePlaylistModal}
+			>
+				<View style={styles.statsBackdrop}>
+					<Pressable
+						style={StyleSheet.absoluteFill}
+						onPress={closePlaylistModal}
+					/>
+					<View
+						style={[
+							styles.playlistModalCard,
+							{
+								backgroundColor: t.colors.surfaceContainer,
+								borderColor: t.colors.outlineVariant,
+							},
+						]}
+					>
+						<View style={styles.statsHeader}>
+							<Text style={[t.type.titleLarge, { color: t.colors.onSurface }]}>
+								{playlistModal.mode === "create"
+									? "Create Playlist"
+									: playlistModal.mode === "edit"
+										? "Edit Playlist"
+										: "Add Songs"}
+							</Text>
+							<Pressable
+								onPress={closePlaylistModal}
+								hitSlop={10}
+								style={[
+									styles.statsCloseBtn,
+									{ backgroundColor: t.colors.surfaceContainerHigh },
+								]}
+							>
+								<IconClose size={18} color={t.colors.onSurface} />
+							</Pressable>
+						</View>
+
+						{playlistModal.mode !== "addSongs" && (
+							<TextInput
+								value={playlistModal.name}
+								onChangeText={(txt) =>
+									setPlaylistModal((prev) => ({ ...prev, name: txt }))
+								}
+								placeholder="Playlist name (e.g. Road Trip)"
+								placeholderTextColor={t.colors.onSurfaceVariant}
+								maxLength={120}
+								style={[
+									t.type.bodyLarge,
+									styles.loginInput,
+									{
+										backgroundColor: t.colors.surfaceContainerHigh,
+										color: t.colors.onSurface,
+									},
+								]}
+							/>
+						)}
+
+						<View style={styles.playlistPickerHeader}>
+							<Text
+								style={[
+									t.type.labelLarge,
+									{ color: t.colors.onSurfaceVariant },
+								]}
+							>
+								Select songs ({playlistModal.selectedIds.length} selected)
+							</Text>
+						</View>
+
+						<View
+							style={[
+								styles.searchBar,
+								{
+									backgroundColor: t.colors.surfaceContainerHigh,
+									height: 42,
+									marginBottom: 10,
+								},
+							]}
+						>
+							<IconSearch size={16} color={t.colors.onSurfaceVariant} />
+							<TextInput
+								value={playlistModal.search}
+								onChangeText={(txt) =>
+									setPlaylistModal((prev) => ({ ...prev, search: txt }))
+								}
+								placeholder="Filter songs by title, artist, album..."
+								placeholderTextColor={t.colors.onSurfaceVariant}
+								style={[
+									t.type.bodyMedium,
+									{ flex: 1, color: t.colors.onSurface, marginLeft: 8 },
+								]}
+							/>
+						</View>
+
+						<ScrollView style={styles.playlistSongPickerList}>
+							{playlistModalFilteredSongs.length === 0 ? (
+								<Text
+									style={[
+										t.type.bodyMedium,
+										{
+											color: t.colors.onSurfaceVariant,
+											textAlign: "center",
+											paddingVertical: 20,
+										},
+									]}
+								>
+									No matching songs found.
+								</Text>
+							) : (
+								playlistModalFilteredSongs.map((tr) => {
+									const checked = playlistModal.selectedIds.includes(tr.id);
+									return (
+										<Pressable
+											key={tr.id}
+											onPress={() => togglePlaylistModalSong(tr.id)}
+											style={[
+												styles.playlistPickerRow,
+												{
+													backgroundColor: checked
+														? "rgba(0, 230, 118, 0.1)"
+														: "transparent",
+												},
+											]}
+										>
+											<View
+												style={[
+													styles.selectCheckbox,
+													{
+														borderColor: checked
+															? t.colors.secondary
+															: t.colors.outline,
+														backgroundColor: checked
+															? t.colors.secondary
+															: "transparent",
+													},
+												]}
+											>
+												{checked && (
+													<Text
+														style={{
+															color: t.colors.onSecondary,
+															fontSize: 12,
+															fontWeight: "700",
+														}}
+													>
+														✓
+													</Text>
+												)}
+											</View>
+											<CoverImage
+												uri={tr.coverUri}
+												size={40}
+												borderRadius={8}
+												t={t}
+											/>
+											<View style={{ flex: 1, marginLeft: 10 }}>
+												<Text
+													style={[
+														t.type.bodyLarge,
+														{ color: t.colors.onSurface, fontWeight: "500" },
+													]}
+													numberOfLines={1}
+												>
+													{tr.title}
+												</Text>
+												<Text
+													style={[
+														t.type.labelSmall,
+														{ color: t.colors.onSurfaceVariant },
+													]}
+													numberOfLines={1}
+												>
+													{tr.artist} • {tr.album}
+												</Text>
+											</View>
+										</Pressable>
+									);
+								})
+							)}
+						</ScrollView>
+
+						<View style={styles.playlistModalFooter}>
+							<Pressable
+								onPress={closePlaylistModal}
+								style={[
+									styles.tonalBtn,
+									{ backgroundColor: t.colors.surfaceContainerHigh },
+								]}
+							>
+								<Text
+									style={[t.type.labelLarge, { color: t.colors.onSurface }]}
+								>
+									Cancel
+								</Text>
+							</Pressable>
+							<Pressable
+								onPress={submitPlaylistModal}
+								disabled={playlistModal.busy}
+								style={[
+									styles.tonalBtn,
+									{
+										backgroundColor: t.colors.secondary,
+										opacity: playlistModal.busy ? 0.6 : 1,
+									},
+								]}
+							>
+								<Text
+									style={[
+										t.type.labelLarge,
+										{ color: t.colors.onSecondary, fontWeight: "700" },
+									]}
+								>
+									{playlistModal.busy
+										? "Saving…"
+										: playlistModal.mode === "create"
+											? "Create Playlist"
+											: "Save Changes"}
+								</Text>
+							</Pressable>
+						</View>
 					</View>
 				</View>
 			</Modal>
@@ -3902,5 +7256,385 @@ const styles = StyleSheet.create({
 		paddingTop: 10,
 		marginTop: 6,
 		borderTopWidth: 1,
+	},
+	tabularText: {
+		fontVariant: ["tabular-nums"],
+	},
+	selectCheckbox: {
+		width: 22,
+		height: 22,
+		borderRadius: 11,
+		borderWidth: 2,
+		alignItems: "center",
+		justifyContent: "center",
+		marginRight: 10,
+	},
+	trackDlEvolutionWrap: {
+		marginTop: 5,
+		gap: 4,
+	},
+	trackDlBarTrack: {
+		width: "100%",
+		height: 4,
+		borderRadius: 2,
+		overflow: "hidden",
+	},
+	trackDlBarFill: {
+		height: "100%",
+		borderRadius: 2,
+	},
+	trackRightActions: {
+		flexDirection: "row",
+		alignItems: "center",
+		gap: 6,
+	},
+	dlBannerWrap: {
+		paddingHorizontal: 16,
+		paddingBottom: 10,
+	},
+	dlBannerCard: {
+		flexDirection: "row",
+		alignItems: "center",
+		justifyContent: "space-between",
+		borderRadius: 16,
+		borderWidth: 1,
+		paddingHorizontal: 14,
+		paddingVertical: 10,
+		gap: 8,
+	},
+	dlBannerActions: {
+		flexDirection: "row",
+		alignItems: "center",
+		gap: 6,
+	},
+	dlBannerBtn: {
+		paddingHorizontal: 10,
+		paddingVertical: 6,
+		borderRadius: 999,
+	},
+	feedHeaderActions: {
+		flexDirection: "row",
+		alignItems: "center",
+		gap: 8,
+	},
+	albumSelectBadge: {
+		position: "absolute",
+		top: 8,
+		right: 8,
+		width: 26,
+		height: 26,
+		borderRadius: 13,
+		borderWidth: 2,
+		alignItems: "center",
+		justifyContent: "center",
+	},
+	albumDlEvolutionWrap: {
+		marginTop: 8,
+		gap: 4,
+	},
+	permRow: {
+		flexDirection: "row",
+		alignItems: "center",
+		justifyContent: "space-between",
+		paddingHorizontal: 14,
+		paddingVertical: 12,
+		borderRadius: 14,
+	},
+	permBadge: {
+		paddingHorizontal: 10,
+		paddingVertical: 4,
+		borderRadius: 999,
+	},
+	bgPermCard: {
+		width: "100%",
+		maxWidth: 360,
+		borderRadius: 28,
+		borderWidth: 1,
+		paddingTop: 24,
+		paddingHorizontal: 22,
+		paddingBottom: 12,
+		alignItems: "center",
+	},
+	subTabRow: {
+		flexDirection: "row",
+		alignItems: "center",
+		gap: 8,
+		marginBottom: 12,
+	},
+	subTabPill: {
+		flexDirection: "row",
+		alignItems: "center",
+		gap: 6,
+		paddingHorizontal: 14,
+		paddingVertical: 8,
+		borderRadius: 999,
+		borderWidth: 1,
+	},
+	newPlaylistCta: {
+		flexDirection: "row",
+		alignItems: "center",
+		gap: 6,
+	},
+	playlistEmptyIcon: {
+		width: 56,
+		height: 56,
+		borderRadius: 18,
+		backgroundColor: "#4A148C",
+		alignItems: "center",
+		justifyContent: "center",
+	},
+	playlistHeroCard: {
+		flexDirection: "row",
+		alignItems: "center",
+		borderRadius: 22,
+		padding: 16,
+		marginBottom: 14,
+	},
+	playlistHeroActions: {
+		flexDirection: "row",
+		alignItems: "center",
+		gap: 8,
+		marginTop: 12,
+	},
+	playlistIconActionBtn: {
+		width: 38,
+		height: 38,
+		borderRadius: 19,
+		alignItems: "center",
+		justifyContent: "center",
+	},
+	playlistQuickPlayBtn: {
+		width: 38,
+		height: 38,
+		borderRadius: 19,
+		alignItems: "center",
+		justifyContent: "center",
+	},
+	playlistRemoveBtn: {
+		width: 34,
+		height: 34,
+		borderRadius: 17,
+		alignItems: "center",
+		justifyContent: "center",
+	},
+	playlistModalCard: {
+		width: "100%",
+		maxWidth: 440,
+		maxHeight: "86%",
+		borderRadius: 28,
+		borderWidth: 1,
+		padding: 20,
+	},
+	playlistPickerHeader: {
+		flexDirection: "row",
+		alignItems: "center",
+		justifyContent: "space-between",
+		marginBottom: 8,
+	},
+	playlistSongPickerList: {
+		maxHeight: 290,
+		marginBottom: 14,
+	},
+	playlistPickerRow: {
+		flexDirection: "row",
+		alignItems: "center",
+		paddingVertical: 8,
+		paddingHorizontal: 8,
+		borderRadius: 12,
+		marginBottom: 2,
+	},
+	playlistModalFooter: {
+		flexDirection: "row",
+		alignItems: "center",
+		justifyContent: "flex-end",
+		gap: 10,
+	},
+	addSheetHeader: {
+		flexDirection: "row",
+		alignItems: "center",
+		justifyContent: "space-between",
+		marginBottom: 14,
+	},
+	addSheetRow: {
+		flexDirection: "row",
+		alignItems: "center",
+		paddingVertical: 10,
+	},
+	npBottomActions: {
+		flexDirection: "row",
+		alignItems: "center",
+		justifyContent: "center",
+		gap: 12,
+		marginTop: 26,
+	},
+	npActionChip: {
+		flexDirection: "row",
+		alignItems: "center",
+		gap: 8,
+		paddingHorizontal: 16,
+		paddingVertical: 10,
+		borderRadius: 999,
+		backgroundColor: "rgba(255, 255, 255, 0.08)",
+		borderWidth: 1,
+		borderColor: "rgba(255, 255, 255, 0.1)",
+	},
+	lyricsAmbientScrim: {
+		...StyleSheet.absoluteFillObject,
+		backgroundColor: "rgba(12, 8, 20, 0.64)",
+	},
+	lyricsScreen: {
+		flex: 1,
+	},
+	lyricsTopHeader: {
+		flexDirection: "row",
+		alignItems: "center",
+		paddingHorizontal: 20,
+		paddingTop: 10,
+		paddingBottom: 14,
+		borderBottomWidth: StyleSheet.hairlineWidth,
+		borderBottomColor: "rgba(255, 255, 255, 0.1)",
+	},
+	lyricsStage: {
+		flex: 1,
+		paddingHorizontal: 26,
+	},
+	lyricsScrollContent: {
+		paddingTop: 32,
+		paddingBottom: 150,
+	},
+	lyricsLineWrap: {
+		paddingVertical: 10,
+	},
+	lyricLineText: {
+		fontFamily: FONT,
+		letterSpacing: -0.4,
+	},
+	lyricLineActive: {
+		fontSize: 29,
+		lineHeight: 38,
+		fontWeight: "700",
+		color: "#FFFFFF",
+		textShadowColor: "rgba(255, 255, 255, 0.34)",
+		textShadowOffset: { width: 0, height: 0 },
+		textShadowRadius: 16,
+	},
+	lyricLinePast: {
+		fontSize: 25,
+		lineHeight: 34,
+		fontWeight: "700",
+		color: "rgba(255, 255, 255, 0.25)",
+	},
+	lyricLineUpcoming: {
+		fontSize: 25,
+		lineHeight: 34,
+		fontWeight: "700",
+		color: "rgba(255, 255, 255, 0.45)",
+	},
+	lyricLinePlain: {
+		fontFamily: FONT,
+		fontSize: 24,
+		lineHeight: 34,
+		fontWeight: "600",
+		letterSpacing: -0.3,
+		color: "rgba(255, 255, 255, 0.88)",
+	},
+	lyricsSourceCredit: {
+		fontFamily: FONT,
+		fontSize: 12,
+		color: "rgba(255, 255, 255, 0.4)",
+		marginTop: 28,
+		textAlign: "left",
+	},
+	lyricsCenterState: {
+		flex: 1,
+		alignItems: "center",
+		justifyContent: "center",
+		paddingHorizontal: 24,
+	},
+	lyricsStateText: {
+		fontFamily: FONT,
+		fontSize: 15,
+		color: "rgba(255, 255, 255, 0.78)",
+		marginTop: 14,
+	},
+	lyricsStateTitle: {
+		fontFamily: FONT,
+		fontSize: 22,
+		fontWeight: "700",
+		color: "#FFFFFF",
+		marginTop: 14,
+		textAlign: "center",
+	},
+	lyricsStateSub: {
+		fontFamily: FONT,
+		fontSize: 14,
+		lineHeight: 20,
+		color: "rgba(255, 255, 255, 0.6)",
+		marginTop: 6,
+		textAlign: "center",
+	},
+	lyricsRetryBtn: {
+		marginTop: 20,
+		paddingHorizontal: 20,
+		paddingVertical: 10,
+		borderRadius: 999,
+		backgroundColor: "rgba(255, 255, 255, 0.16)",
+	},
+	lyricsRetryText: {
+		fontFamily: FONT,
+		fontSize: 14,
+		fontWeight: "600",
+		color: "#FFFFFF",
+	},
+	lyricsDotsRow: {
+		flexDirection: "row",
+		alignItems: "center",
+		gap: 10,
+		paddingVertical: 10,
+	},
+	lyricsDot: {
+		width: 11,
+		height: 11,
+		borderRadius: 5.5,
+		backgroundColor: "#FFFFFF",
+	},
+	lyricsBottomBar: {
+		width: "100%",
+		paddingHorizontal: 24,
+		paddingTop: 10,
+		paddingBottom: 18,
+		backgroundColor: "rgba(12, 8, 20, 0.72)",
+		borderTopWidth: StyleSheet.hairlineWidth,
+		borderTopColor: "rgba(255, 255, 255, 0.1)",
+	},
+	lyricsTransportRow: {
+		flexDirection: "row",
+		alignItems: "center",
+		justifyContent: "space-between",
+		marginTop: 8,
+	},
+	lyricsTransportCenter: {
+		flexDirection: "row",
+		alignItems: "center",
+		gap: 24,
+	},
+	lyricsPlayBtn: {
+		width: 58,
+		height: 58,
+		borderRadius: 29,
+		backgroundColor: "#FFFFFF",
+		alignItems: "center",
+		justifyContent: "center",
+	},
+	npBottomPillBtn: {
+		width: 42,
+		height: 42,
+		borderRadius: 21,
+		backgroundColor: "rgba(255, 255, 255, 0.12)",
+		alignItems: "center",
+		justifyContent: "center",
+	},
+	npBottomPillActive: {
+		backgroundColor: "#FFFFFF",
 	},
 });

@@ -145,3 +145,134 @@ export async function toggleFavoriteTrack(trackId) {
 		return false;
 	}
 }
+
+export async function loadCachedPlaylists() {
+	try {
+		const raw = await AsyncStorage.getItem(KEYS.PLAYLISTS);
+		const arr = raw ? JSON.parse(raw) : [];
+		return Array.isArray(arr) ? arr : [];
+	} catch {
+		return [];
+	}
+}
+
+export async function saveCachedPlaylists(playlists) {
+	try {
+		await AsyncStorage.setItem(
+			KEYS.PLAYLISTS,
+			JSON.stringify(Array.isArray(playlists) ? playlists : []),
+		);
+	} catch {}
+}
+
+const LYRICS_PREFIX = "musicx:lyrics:";
+const LYRICS_DB_KEY = "musicx:offline:lyrics_db";
+const LYRICS_PENDING_SYNC_KEY = "musicx:offline:lyrics_pending_sync";
+
+export async function loadCachedLyrics(trackId) {
+	if (!trackId) return null;
+	try {
+		const db = await loadLocalLyricsDb();
+		if (db[trackId]?.found) return db[trackId];
+		const raw = await AsyncStorage.getItem(`${LYRICS_PREFIX}${trackId}`);
+		return raw ? JSON.parse(raw) : null;
+	} catch {
+		return null;
+	}
+}
+
+export async function saveCachedLyrics(trackId, lyricsData, metaKey = "") {
+	if (!trackId || !lyricsData) return;
+	try {
+		if (lyricsData.found) {
+			await saveLyricsToLocalDb(trackId, lyricsData, metaKey);
+			return;
+		}
+		// Never overwrite already-saved found lyrics with a negative result
+		const existing = await loadCachedLyrics(trackId);
+		if (existing?.found) return;
+		await AsyncStorage.setItem(
+			`${LYRICS_PREFIX}${trackId}`,
+			JSON.stringify(lyricsData),
+		);
+	} catch {}
+}
+
+export async function loadLocalLyricsDb() {
+	try {
+		const raw = await AsyncStorage.getItem(LYRICS_DB_KEY);
+		const parsed = raw ? JSON.parse(raw) : {};
+		return parsed && typeof parsed === "object" ? parsed : {};
+	} catch {
+		return {};
+	}
+}
+
+export async function saveLyricsToLocalDb(trackId, lyricsData, metaKey = "") {
+	if (!lyricsData?.found) return;
+	try {
+		const db = await loadLocalLyricsDb();
+		if (trackId) db[trackId] = lyricsData;
+		if (metaKey) db[metaKey] = lyricsData;
+		await AsyncStorage.setItem(LYRICS_DB_KEY, JSON.stringify(db));
+		if (trackId) {
+			await AsyncStorage.setItem(
+				`${LYRICS_PREFIX}${trackId}`,
+				JSON.stringify(lyricsData),
+			);
+		}
+	} catch {}
+}
+
+export async function mergeServerLyricsIntoLocalDb(serverLyricsMap = {}) {
+	try {
+		const localDb = await loadLocalLyricsDb();
+		let mutated = false;
+		for (const [key, val] of Object.entries(serverLyricsMap || {})) {
+			if (!val?.found) continue;
+			const cur = localDb[key];
+			// Prefer synced over unsynced, or adopt server copy if missing locally
+			if (!cur?.found || (!cur.synced && val.synced)) {
+				localDb[key] = val;
+				mutated = true;
+			}
+		}
+		if (mutated) {
+			await AsyncStorage.setItem(LYRICS_DB_KEY, JSON.stringify(localDb));
+		}
+		return localDb;
+	} catch {
+		return {};
+	}
+}
+
+export async function queueLyricsForServerSync(trackId, lyricsData) {
+	if (!trackId || !lyricsData?.found) return;
+	try {
+		const raw = await AsyncStorage.getItem(LYRICS_PENDING_SYNC_KEY);
+		const map = raw ? JSON.parse(raw) : {};
+		map[trackId] = lyricsData;
+		await AsyncStorage.setItem(LYRICS_PENDING_SYNC_KEY, JSON.stringify(map));
+	} catch {}
+}
+
+export async function loadPendingLyricsSync() {
+	try {
+		const raw = await AsyncStorage.getItem(LYRICS_PENDING_SYNC_KEY);
+		const parsed = raw ? JSON.parse(raw) : {};
+		return parsed && typeof parsed === "object" ? parsed : {};
+	} catch {
+		return {};
+	}
+}
+
+export async function clearPendingLyricsSync(trackId) {
+	if (!trackId) return;
+	try {
+		const map = await loadPendingLyricsSync();
+		if (trackId in map) {
+			delete map[trackId];
+			await AsyncStorage.setItem(LYRICS_PENDING_SYNC_KEY, JSON.stringify(map));
+		}
+	} catch {}
+}

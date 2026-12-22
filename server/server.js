@@ -2,6 +2,7 @@ const express = require("express");
 const session = require("express-session");
 const { RedisStore } = require("connect-redis");
 const redis = require("redis");
+const bcrypt = require("bcrypt");
 const cors = require("cors");
 const compression = require("compression");
 const path = require("node:path");
@@ -16,6 +17,7 @@ const DEFAULT_MEDIA_ROOT = path.join(__dirname, "media");
 const VIDEOS_DIR = path.join(DEFAULT_MEDIA_ROOT, "Videos");
 const NANODB_DIR = path.join(DEFAULT_MEDIA_ROOT, ".nanodb");
 const COVERS_DIR = path.join(NANODB_DIR, "covers");
+const LYRICS_DIR = path.join(NANODB_DIR, "lyrics");
 const WEB_VIDEO_CACHE_DIR = path.join(NANODB_DIR, "webcache");
 const NANODB_FILE = path.join(NANODB_DIR, "nanodb_v5.json");
 const PROTECTED_VIDEO_FOLDERS = {
@@ -28,8 +30,18 @@ const PROTECTED_VIDEO_FOLDERS = {
 const CHAPTERS_VERSION = 2;
 const hasFreshChapters = (t) =>
 	t?.mediaType !== "audiobook" || t?.chaptersVersion === CHAPTERS_VERSION;
+// Bump when metadata text decoding changes so stale/mojibake tags get re-extracted
+const METADATA_VERSION = 2;
+const hasReplacementChar = (s) => typeof s === "string" && s.includes("\ufffd");
+const hasFreshMetadata = (t) =>
+	t?.metadataVersion === METADATA_VERSION &&
+	!hasReplacementChar(t?.title) &&
+	!hasReplacementChar(t?.artist) &&
+	!hasReplacementChar(t?.album) &&
+	!hasReplacementChar(t?.albumKey);
 
 fs.mkdirSync(COVERS_DIR, { recursive: true });
+fs.mkdirSync(LYRICS_DIR, { recursive: true });
 fs.mkdirSync(WEB_VIDEO_CACHE_DIR, { recursive: true });
 
 const AUDIO_EXTS = new Set([
@@ -88,6 +100,8 @@ let serverNanoDb = {
 	albums: {},
 	artists: {},
 	listeningStats: {},
+	playlists: {},
+	lyrics: {},
 };
 try {
 	if (fs.existsSync(NANODB_FILE)) {
@@ -98,6 +112,8 @@ try {
 			albums: {},
 			artists: {},
 			listeningStats: {},
+			playlists: {},
+			lyrics: {},
 			...loaded,
 		};
 	}
@@ -109,12 +125,183 @@ function saveServerNanoDb() {
 	} catch {}
 }
 
+// ============================================================================
+// INITIAL DB SEED (AUTO-RESTORES db/musicx_db_dump.json WHEN DB IS EMPTY)
+// ============================================================================
+function findDbDumpFile() {
+	const candidates = [
+		process.env.MUSICX_DB_DUMP_PATH,
+		path.join(__dirname, "db", "musicx_db_dump.json"),
+		path.join(__dirname, "..", "db", "musicx_db_dump.json"),
+	].filter(Boolean);
+	for (const p of candidates) {
+		try {
+			if (fs.existsSync(p)) return p;
+		} catch {}
+	}
+	return null;
+}
+
+function readDbDump() {
+	const dumpPath = findDbDumpFile();
+	if (!dumpPath) return null;
+	try {
+		const data = JSON.parse(fs.readFileSync(dumpPath, "utf8"));
+		return { dumpPath, data };
+	} catch (err) {
+		console.error("Failed to parse DB dump:", err.message);
+		return null;
+	}
+}
+
+function isNanoDbEmpty(db) {
+	if (!db || typeof db !== "object") return true;
+	const count = (obj) =>
+		obj && typeof obj === "object" ? Object.keys(obj).length : 0;
+	return (
+		count(db.tracks) === 0 &&
+		count(db.albums) === 0 &&
+		count(db.artists) === 0 &&
+		count(db.listeningStats) === 0 &&
+		count(db.playlists) === 0 &&
+		count(db.lyrics) === 0
+	);
+}
+
+function seedNanoDbFromDumpIfEmpty() {
+	if (!isNanoDbEmpty(serverNanoDb)) return false;
+	const loaded = readDbDump();
+	if (!loaded?.data?.nanoDb) return false;
+	const dumpNano = loaded.data.nanoDb;
+	serverNanoDb = {
+		version: 2,
+		tracks: dumpNano.tracks || {},
+		albums: dumpNano.albums || {},
+		artists: dumpNano.artists || {},
+		listeningStats: dumpNano.listeningStats || {},
+		playlists: dumpNano.playlists || {},
+		lyrics: dumpNano.lyrics || {},
+	};
+	saveServerNanoDb();
+	// Also populate disk lyrics cache files from the restored dump
+	for (const [key, lyr] of Object.entries(serverNanoDb.lyrics || {})) {
+		if (!lyr?.found) continue;
+		try {
+			const cacheKey = key.startsWith("meta::") ? key : `track::${key}`;
+			const hash = crypto
+				.createHash("md5")
+				.update(String(cacheKey))
+				.digest("hex")
+				.slice(0, 18);
+			fs.writeFileSync(
+				path.join(LYRICS_DIR, `${hash}.json`),
+				JSON.stringify(lyr),
+			);
+		} catch {}
+	}
+	console.log(`[DB Seed] Empty NanoDB restored from ${loaded.dumpPath}`);
+	return true;
+}
+
+seedNanoDbFromDumpIfEmpty();
+
+async function seedRedisFromDumpIfEmpty(client) {
+	const loaded = readDbDump();
+	if (!loaded?.data?.redis) return false;
+	try {
+		// Check whether Redis already contains any persisted app data
+		const existingAppKeys = [];
+		for await (const entry of client.scanIterator({
+			MATCH: "musicx:*",
+			COUNT: 100,
+		})) {
+			const batch = Array.isArray(entry) ? entry : [entry];
+			for (const k of batch) {
+				const key = String(k);
+				if (key !== "musicx:filemap") existingAppKeys.push(key);
+			}
+			if (existingAppKeys.length > 0) return false;
+		}
+
+		const r = loaded.data.redis;
+		for (const [username, userObj] of Object.entries(r.users || {})) {
+			if (!username || !userObj || typeof userObj !== "object") continue;
+			const hashFields = { username: String(userObj.username || username) };
+			if (userObj.passwordHash) {
+				hashFields.passwordHash = String(userObj.passwordHash);
+			}
+			for (const [k, v] of Object.entries(userObj)) {
+				if (k === "username" || k === "password" || k === "passwordHash") {
+					continue;
+				}
+				if (v !== undefined && v !== null) hashFields[k] = String(v);
+			}
+			if (hashFields.passwordHash) {
+				await client.hSet(`user:${username}`, hashFields);
+			}
+		}
+		for (const [user, favs] of Object.entries(r.favorites || {})) {
+			if (Array.isArray(favs) && favs.length > 0) {
+				await client.sAdd(`musicx:favorites:${user}`, favs.map(String));
+			}
+		}
+		for (const [user, progMap] of Object.entries(r.progress || {})) {
+			for (const [tid, val] of Object.entries(progMap || {})) {
+				await client.hSet(
+					`musicx:progress:${user}`,
+					tid,
+					typeof val === "string" ? val : JSON.stringify(val),
+				);
+			}
+		}
+		for (const [user, settings] of Object.entries(r.settings || {})) {
+			if (settings && typeof settings === "object") {
+				await client.set(`musicx:settings:${user}`, JSON.stringify(settings));
+			}
+		}
+		for (const [user, pls] of Object.entries(r.playlists || {})) {
+			if (Array.isArray(pls)) {
+				await client.set(`musicx:playlists:${user}`, JSON.stringify(pls));
+			}
+		}
+		for (const [tid, lyr] of Object.entries(r.lyrics || {})) {
+			if (lyr?.found) {
+				await client.hSet("musicx:lyrics", tid, JSON.stringify(lyr));
+			}
+		}
+		for (const [tid, fp] of Object.entries(r.filemap || {})) {
+			if (fp) await client.hSet("musicx:filemap", tid, String(fp));
+		}
+
+		// Mirror NanoDB playlists/lyrics into Redis if Redis section didn't have them
+		for (const [user, pls] of Object.entries(serverNanoDb.playlists || {})) {
+			if (Array.isArray(pls) && pls.length > 0 && !r.playlists?.[user]) {
+				await client.set(`musicx:playlists:${user}`, JSON.stringify(pls));
+			}
+		}
+		for (const [tid, lyr] of Object.entries(serverNanoDb.lyrics || {})) {
+			if (lyr?.found && !tid.startsWith("meta::") && !r.lyrics?.[tid]) {
+				await client.hSet("musicx:lyrics", tid, JSON.stringify(lyr));
+			}
+		}
+
+		console.log(`[DB Seed] Empty Redis restored from ${loaded.dumpPath}`);
+		return true;
+	} catch (err) {
+		console.error("[DB Seed] Failed to seed Redis from dump:", err.message);
+		return false;
+	}
+}
+
 function albumHash(albumKey) {
 	return crypto.createHash("md5").update(albumKey).digest("hex").slice(0, 14);
 }
 
 function makeAlbumKey(mediaType, album, title) {
-	return `${mediaType}::${(album || title || "unknown").trim().toLowerCase()}`;
+	return `${mediaType}::${String(album || title || "unknown")
+		.normalize("NFC")
+		.trim()
+		.toLowerCase()}`;
 }
 
 function saveCoverBufferOffline(albumKey, imgBuf, ext = "jpg") {
@@ -794,14 +981,79 @@ function extractImageSlice(buf) {
 	return null;
 }
 
+function normalizeMetaText(str) {
+	return String(str || "")
+		.replace(/\0/g, "")
+		.replace(/\uFEFF/g, "")
+		.normalize("NFC")
+		.trim();
+}
+
+function decodeWindows1252(buf) {
+	try {
+		return new TextDecoder("windows-1252").decode(buf);
+	} catch {
+		return buf.toString("latin1");
+	}
+}
+
+function decodeUtf16Be(buf) {
+	try {
+		return new TextDecoder("utf-16be").decode(buf);
+	} catch {
+		const len = buf.length - (buf.length % 2);
+		const swapped = Buffer.allocUnsafe(len);
+		for (let i = 0; i < len; i += 2) {
+			swapped[i] = buf[i + 1];
+			swapped[i + 1] = buf[i];
+		}
+		return swapped.toString("utf16le");
+	}
+}
+
+function decodeUtf8OrWin1252(buf) {
+	let hasNonAscii = false;
+	for (let i = 0; i < buf.length; i++) {
+		if (buf[i] >= 0x80) {
+			hasNonAscii = true;
+			break;
+		}
+	}
+	if (!hasNonAscii) {
+		return normalizeMetaText(buf.toString("ascii"));
+	}
+	try {
+		return normalizeMetaText(
+			new TextDecoder("utf-8", { fatal: true }).decode(buf),
+		);
+	} catch {
+		return normalizeMetaText(decodeWindows1252(buf));
+	}
+}
+
 function decodeId3Text(buf) {
 	if (buf.length <= 1) return "";
 	const enc = buf[0];
 	const payload = buf.subarray(1);
-	if (enc === 1 || enc === 2) {
-		return payload.toString("utf16le").replace(/\0/g, "").trim();
+	if (enc === 1) {
+		// UTF-16 with BOM (FE FF = BE, FF FE = LE)
+		if (payload.length >= 2 && payload[0] === 0xfe && payload[1] === 0xff) {
+			return normalizeMetaText(decodeUtf16Be(payload.subarray(2)));
+		}
+		if (payload.length >= 2 && payload[0] === 0xff && payload[1] === 0xfe) {
+			return normalizeMetaText(payload.subarray(2).toString("utf16le"));
+		}
+		if (payload.length >= 2 && payload[0] === 0x00 && payload[1] !== 0x00) {
+			return normalizeMetaText(decodeUtf16Be(payload));
+		}
+		return normalizeMetaText(payload.toString("utf16le"));
 	}
-	return payload.toString("utf8").replace(/\0/g, "").trim();
+	if (enc === 2) {
+		// UTF-16BE without BOM (ID3v2.4)
+		return normalizeMetaText(decodeUtf16Be(payload));
+	}
+	// enc === 0 (ISO-8859-1 / Windows-1252) or enc === 3 (UTF-8)
+	return decodeUtf8OrWin1252(payload);
 }
 
 function parseID3Buffer(buf) {
@@ -950,10 +1202,7 @@ function parseMP4Buffer(buf) {
 					if (buf.toString("ascii", i + 8, i + 12) === "data") {
 						const dataSize = buf.readUInt32BE(i + 4);
 						const textLen = Math.max(0, dataSize - 16);
-						const text = buf
-							.toString("utf8", i + 20, i + 20 + textLen)
-							.replace(/\0/g, "")
-							.trim();
+						const text = decodeBufferTextClean(buf, i + 20, i + 20 + textLen);
 						if (text) {
 							if (fourCC === "sonm" && !meta.title) meta.title = text;
 							if (
@@ -976,10 +1225,7 @@ function parseMP4Buffer(buf) {
 					if (buf.toString("ascii", i + 8, i + 12) === "data") {
 						const dataSize = buf.readUInt32BE(i + 4);
 						const textLen = Math.max(0, dataSize - 16);
-						const text = buf
-							.toString("utf8", i + 20, i + 20 + textLen)
-							.replace(/\0/g, "")
-							.trim();
+						const text = decodeBufferTextClean(buf, i + 20, i + 20 + textLen);
 						if (text) {
 							if (tag === "nam" && !meta.title) meta.title = text;
 							if (tag === "ART" && !meta.artist) meta.artist = text;
@@ -1035,7 +1281,7 @@ function parseFlacBuffer(buf) {
 					const cLen = buf.readUInt32LE(p);
 					p += 4;
 					if (p + cLen > blockEnd) break;
-					const comment = buf.toString("utf8", p, p + cLen);
+					const comment = decodeBufferTextClean(buf, p, p + cLen);
 					p += cLen;
 					const eq = comment.indexOf("=");
 					if (eq <= 0) continue;
@@ -1080,12 +1326,7 @@ function parseFlacBuffer(buf) {
 }
 
 function decodeBufferTextClean(buf, start, end) {
-	const slice = buf.subarray(start, end);
-	const utf8 = slice.toString("utf8").replace(/\0/g, "").trim();
-	if (utf8.includes("\ufffd")) {
-		return slice.toString("latin1").replace(/\0/g, "").trim();
-	}
-	return utf8;
+	return decodeUtf8OrWin1252(buf.subarray(start, end));
 }
 
 function findMp4MoovAtom(fd, fileSize) {
@@ -1723,12 +1964,25 @@ const DEFAULT_PASSWORD = process.env.MUSICX_PASSWORD || "change-me";
 redisClient.connect().then(async () => {
 	console.log("Connected to Redis");
 
-	await redisClient
-		.hSet(`user:${DEFAULT_USER}`, {
-			username: DEFAULT_USER,
-			password: DEFAULT_PASSWORD,
-		})
-		.catch(() => {});
+	await seedRedisFromDumpIfEmpty(redisClient);
+
+	const existingDefaultUser = await redisClient
+		.hGetAll(`user:${DEFAULT_USER}`)
+		.catch(() => ({}));
+	const hasExplicitEnvPassword = Boolean(process.env.MUSICX_PASSWORD);
+	const hasRestoredUser = Boolean(
+		existingDefaultUser?.passwordHash || existingDefaultUser?.password,
+	);
+	if (hasExplicitEnvPassword || !hasRestoredUser) {
+		const passwordHash = await bcrypt.hash(DEFAULT_PASSWORD, 10);
+		await redisClient
+			.hSet(`user:${DEFAULT_USER}`, {
+				username: DEFAULT_USER,
+				passwordHash,
+			})
+			.catch(() => {});
+		await redisClient.hDel(`user:${DEFAULT_USER}`, "password").catch(() => {});
+	}
 });
 
 // Middleware
@@ -1942,6 +2196,7 @@ function getOrBuildTrackEntryFast(filePath) {
 		cached?.processed &&
 		cached.mediaType === mediaType &&
 		hasFreshChapters(cached) &&
+		hasFreshMetadata(cached) &&
 		cached.sizeBytes === statSize
 	) {
 		const alb = serverNanoDb.albums[cached.albumKey];
@@ -1958,9 +2213,9 @@ function getOrBuildTrackEntryFast(filePath) {
 	const filename = path.basename(filePath);
 	const base = path.basename(filePath, ext);
 	const dirPath = path.dirname(filePath);
-	const folderName = path.basename(dirPath);
+	const folderName = path.basename(dirPath).normalize("NFC");
 
-	const cleanBaseTitle = base.replace(/[_-]+/g, " ").trim();
+	const cleanBaseTitle = base.normalize("NFC").replace(/[_-]+/g, " ").trim();
 	const samplePreset = SAMPLE_ALBUM_MAPPING[cleanBaseTitle];
 	const parsedNums = parseTrackNumberFromFilename(filename);
 	const isGenericFolder =
@@ -1968,10 +2223,14 @@ function getOrBuildTrackEntryFast(filePath) {
 			(folderName || "").trim(),
 		);
 
-	const title = cached?.title || samplePreset?.title || cleanBaseTitle;
-	const artist = cached?.artist || samplePreset?.artist || "Unknown Artist";
+	const safeCachedText = (val) =>
+		typeof val === "string" && !hasReplacementChar(val) ? val : null;
+	const title =
+		safeCachedText(cached?.title) || samplePreset?.title || cleanBaseTitle;
+	const artist =
+		safeCachedText(cached?.artist) || samplePreset?.artist || "Unknown Artist";
 	const album =
-		cached?.album ||
+		safeCachedText(cached?.album) ||
 		samplePreset?.album ||
 		(mediaType === "audiobook"
 			? title
@@ -2024,7 +2283,8 @@ function getOrBuildTrackEntryFast(filePath) {
 				cached.sizeBytes === statSize &&
 				cached.mediaType === mediaType &&
 				albValid &&
-				hasFreshChapters(cached),
+				hasFreshChapters(cached) &&
+				hasFreshMetadata(cached),
 		),
 		filePath,
 		directory: dirPath,
@@ -2056,6 +2316,7 @@ async function processUnprocessedServerTracksInBackground(tracks) {
 				cachedTrack.sizeBytes === track.sizeBytes &&
 				cachedTrack.mediaType === track.mediaType &&
 				hasFreshChapters(cachedTrack) &&
+				hasFreshMetadata(cachedTrack) &&
 				isAlbumCoverValidOnDisk(serverNanoDb.albums[cachedTrack.albumKey])
 			) {
 				continue;
@@ -2148,9 +2409,22 @@ async function processUnprocessedServerTracksInBackground(tracks) {
 				coverSource,
 				chapters,
 				chaptersVersion: CHAPTERS_VERSION,
+				metadataVersion: METADATA_VERSION,
 				processed: true,
 			};
 			changed = true;
+		}
+		// Prune orphaned album entries left behind after metadata re-extraction or file removal
+		const activeAlbumKeys = new Set(
+			Object.values(serverNanoDb.tracks)
+				.map((t) => t?.albumKey)
+				.filter(Boolean),
+		);
+		for (const albKey of Object.keys(serverNanoDb.albums)) {
+			if (!activeAlbumKeys.has(albKey)) {
+				delete serverNanoDb.albums[albKey];
+				changed = true;
+			}
 		}
 		if (changed) saveServerNanoDb();
 	} catch (err) {
@@ -2341,7 +2615,14 @@ app.post("/api/login", async (req, res) => {
 	}
 	try {
 		const user = await redisClient.hGetAll(`user:${username}`);
-		if (!user?.password || user.password !== password) {
+		let validPassword = false;
+		if (user?.passwordHash) {
+			validPassword = await bcrypt.compare(password, user.passwordHash);
+		}
+		if (!validPassword && user?.password) {
+			validPassword = user.password === password;
+		}
+		if (!validPassword) {
 			return res.status(401).json({ error: "Invalid credentials" });
 		}
 		req.session.user = username;
@@ -2917,6 +3198,738 @@ app.put("/api/settings", requireAuth, async (req, res) => {
 	}
 });
 
+// ============================================================================
+// PLAYLISTS (PERSISTED IN NANODB ON DISK + REDIS MIRROR)
+// ============================================================================
+function getUserPlaylists(user) {
+	if (!serverNanoDb.playlists || typeof serverNanoDb.playlists !== "object") {
+		serverNanoDb.playlists = {};
+	}
+	const list = serverNanoDb.playlists[user];
+	return Array.isArray(list) ? list : [];
+}
+
+function saveUserPlaylists(user, playlists) {
+	if (!serverNanoDb.playlists || typeof serverNanoDb.playlists !== "object") {
+		serverNanoDb.playlists = {};
+	}
+	serverNanoDb.playlists[user] = playlists;
+	saveServerNanoDb();
+	redisClient
+		.set(`musicx:playlists:${user}`, JSON.stringify(playlists))
+		.catch(() => {});
+}
+
+function sanitizeTrackIds(rawIds) {
+	if (!Array.isArray(rawIds)) return [];
+	const seen = new Set();
+	const out = [];
+	for (const id of rawIds) {
+		const s = String(id || "").trim();
+		if (s && !seen.has(s)) {
+			seen.add(s);
+			out.push(s);
+		}
+	}
+	return out;
+}
+
+app.get("/api/playlists", requireAuth, async (req, res) => {
+	try {
+		const playlists = getUserPlaylists(req.authUser);
+		res.json({ playlists });
+	} catch (err) {
+		console.error("Get playlists error:", err);
+		res.status(500).json({ error: "Failed to load playlists" });
+	}
+});
+
+app.post("/api/playlists", requireAuth, async (req, res) => {
+	try {
+		const name = String(req.body?.name || "")
+			.trim()
+			.slice(0, 120);
+		if (!name) {
+			return res.status(400).json({ error: "Playlist name is required" });
+		}
+		const trackIds = sanitizeTrackIds(req.body?.trackIds);
+		const now = Date.now();
+		const playlist = {
+			id: `pl_${crypto.randomBytes(6).toString("hex")}`,
+			name,
+			trackIds,
+			createdAt: now,
+			updatedAt: now,
+		};
+		const playlists = [playlist, ...getUserPlaylists(req.authUser)];
+		saveUserPlaylists(req.authUser, playlists);
+		res.status(201).json({ success: true, playlist, playlists });
+	} catch (err) {
+		console.error("Create playlist error:", err);
+		res.status(500).json({ error: "Failed to create playlist" });
+	}
+});
+
+app.put("/api/playlists/:id", requireAuth, async (req, res) => {
+	try {
+		const { id } = req.params;
+		const playlists = [...getUserPlaylists(req.authUser)];
+		const idx = playlists.findIndex((p) => p.id === id);
+		if (idx < 0) {
+			return res.status(404).json({ error: "Playlist not found" });
+		}
+		const current = playlists[idx];
+		const nextName =
+			req.body?.name !== undefined
+				? String(req.body.name || "")
+						.trim()
+						.slice(0, 120)
+				: current.name;
+		if (!nextName) {
+			return res.status(400).json({ error: "Playlist name is required" });
+		}
+		const nextTrackIds =
+			req.body?.trackIds !== undefined
+				? sanitizeTrackIds(req.body.trackIds)
+				: current.trackIds;
+		const updated = {
+			...current,
+			name: nextName,
+			trackIds: nextTrackIds,
+			updatedAt: Date.now(),
+		};
+		playlists[idx] = updated;
+		saveUserPlaylists(req.authUser, playlists);
+		res.json({ success: true, playlist: updated, playlists });
+	} catch (err) {
+		console.error("Update playlist error:", err);
+		res.status(500).json({ error: "Failed to update playlist" });
+	}
+});
+
+app.post("/api/playlists/:id/tracks", requireAuth, async (req, res) => {
+	try {
+		const { id } = req.params;
+		const playlists = [...getUserPlaylists(req.authUser)];
+		const idx = playlists.findIndex((p) => p.id === id);
+		if (idx < 0) {
+			return res.status(404).json({ error: "Playlist not found" });
+		}
+		const incoming = Array.isArray(req.body?.trackIds)
+			? req.body.trackIds
+			: req.body?.trackId
+				? [req.body.trackId]
+				: [];
+		const merged = sanitizeTrackIds([
+			...(playlists[idx].trackIds || []),
+			...incoming,
+		]);
+		const updated = {
+			...playlists[idx],
+			trackIds: merged,
+			updatedAt: Date.now(),
+		};
+		playlists[idx] = updated;
+		saveUserPlaylists(req.authUser, playlists);
+		res.json({ success: true, playlist: updated, playlists });
+	} catch (err) {
+		console.error("Add playlist tracks error:", err);
+		res.status(500).json({ error: "Failed to add songs to playlist" });
+	}
+});
+
+app.delete(
+	"/api/playlists/:id/tracks/:trackId",
+	requireAuth,
+	async (req, res) => {
+		try {
+			const { id, trackId } = req.params;
+			const playlists = [...getUserPlaylists(req.authUser)];
+			const idx = playlists.findIndex((p) => p.id === id);
+			if (idx < 0) {
+				return res.status(404).json({ error: "Playlist not found" });
+			}
+			const updated = {
+				...playlists[idx],
+				trackIds: (playlists[idx].trackIds || []).filter(
+					(tid) => tid !== trackId,
+				),
+				updatedAt: Date.now(),
+			};
+			playlists[idx] = updated;
+			saveUserPlaylists(req.authUser, playlists);
+			res.json({ success: true, playlist: updated, playlists });
+		} catch (err) {
+			console.error("Remove playlist track error:", err);
+			res.status(500).json({ error: "Failed to remove song from playlist" });
+		}
+	},
+);
+
+app.delete("/api/playlists/:id", requireAuth, async (req, res) => {
+	try {
+		const { id } = req.params;
+		const playlists = getUserPlaylists(req.authUser).filter((p) => p.id !== id);
+		saveUserPlaylists(req.authUser, playlists);
+		res.json({ success: true, playlists });
+	} catch (err) {
+		console.error("Delete playlist error:", err);
+		res.status(500).json({ error: "Failed to delete playlist" });
+	}
+});
+
+// ============================================================================
+// SYNCED & PLAIN LYRICS ENGINE (LRCLIB + LYRICS.OVH + SIDECAR .LRC + CACHE)
+// ============================================================================
+function cleanLyricsQueryField(raw = "", { isTitle = false } = {}) {
+	let s = String(raw || "")
+		.normalize("NFC")
+		.trim();
+	if (isTitle) {
+		s = s
+			.replace(/^\d{1,2}\s*[-_.]\s*\d{1,3}\s+/, "")
+			.replace(/^\d{1,3}\s*[-_.)]?\s+/, "");
+	}
+	s = s
+		.replace(
+			/\s*[([](official\s*(music\s*)?video|official\s*audio|lyric\s*video|lyrics|audio|remaster(ed)?(\s*\d{4})?|explicit|clean|deluxe(\s*edition)?|bonus\s*track|radio\s*edit|hd|hq|4k|mono|stereo)[^)\]]*[)\]]/gi,
+			"",
+		)
+		.replace(/[_]+/g, " ")
+		.replace(/\s+/g, " ")
+		.trim();
+	return s;
+}
+
+function parseLrcLyrics(lrcText = "") {
+	const rawLines = String(lrcText || "").split(/\r?\n/);
+	let offsetMs = 0;
+	const parsed = [];
+	const timeTagRe = /\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?\]/g;
+
+	for (const rawLine of rawLines) {
+		const offsetMatch = rawLine.match(/^\[offset:\s*([+-]?\d+)\s*\]$/i);
+		if (offsetMatch) {
+			offsetMs = Number.parseInt(offsetMatch[1], 10) || 0;
+			continue;
+		}
+		// Skip metadata headers like [ar:Artist], [ti:Title], [al:Album]
+		if (/^\[(ar|ti|al|by|re|ve|length):/i.test(rawLine.trim())) continue;
+
+		const times = [];
+		let match = timeTagRe.exec(rawLine);
+		while (match !== null) {
+			const min = Number.parseInt(match[1], 10) || 0;
+			const sec = Number.parseInt(match[2], 10) || 0;
+			const fracStr = match[3] || "0";
+			const frac =
+				fracStr.length === 1
+					? Number.parseInt(fracStr, 10) / 10
+					: fracStr.length === 2
+						? Number.parseInt(fracStr, 10) / 100
+						: Number.parseInt(fracStr.slice(0, 3), 10) / 1000;
+			times.push(Math.max(0, min * 60 + sec + frac + offsetMs / 1000));
+			match = timeTagRe.exec(rawLine);
+		}
+		timeTagRe.lastIndex = 0;
+
+		if (times.length === 0) continue;
+		const text = rawLine.replace(timeTagRe, "").trim();
+		for (const timeSec of times) {
+			parsed.push({ timeSec: Math.round(timeSec * 1000) / 1000, text });
+		}
+	}
+
+	parsed.sort((a, b) => a.timeSec - b.timeSec);
+	// Collapse consecutive empty instrumental markers while preserving meaningful pauses
+	const cleaned = [];
+	for (const line of parsed) {
+		if (!line.text) {
+			if (cleaned.length > 0 && cleaned[cleaned.length - 1].text === "") {
+				continue;
+			}
+		}
+		cleaned.push(line);
+	}
+	return cleaned;
+}
+
+function parsePlainLyrics(plainText = "") {
+	return String(plainText || "")
+		.split(/\r?\n/)
+		.map((l) => l.trim());
+}
+
+function lyricsCachePath(cacheKey) {
+	const hash = crypto
+		.createHash("md5")
+		.update(String(cacheKey))
+		.digest("hex")
+		.slice(0, 18);
+	return path.join(LYRICS_DIR, `${hash}.json`);
+}
+
+function scoreLrcCandidate(candidate, targetTitle, targetArtist, durationSec) {
+	if (!candidate) return -999;
+	const hasSynced =
+		typeof candidate.syncedLyrics === "string" &&
+		candidate.syncedLyrics.trim().length > 0;
+	const hasPlain =
+		typeof candidate.plainLyrics === "string" &&
+		candidate.plainLyrics.trim().length > 0;
+	if (!hasSynced && !hasPlain && !candidate.instrumental) return -999;
+
+	const titleS = scoreSimilarity(targetTitle, candidate.trackName || "");
+	const artistS = targetArtist
+		? scoreArtist(targetArtist, candidate.artistName || "")
+		: 60;
+	if (titleS < 50 || (targetArtist && artistS < 45)) return -500;
+
+	let score = titleS * 1.4 + artistS * 1.2;
+	if (hasSynced) score += 60;
+	if (
+		Number.isFinite(durationSec) &&
+		durationSec > 10 &&
+		Number.isFinite(Number(candidate.duration))
+	) {
+		const diff = Math.abs(durationSec - Number(candidate.duration));
+		if (diff <= 3) score += 35;
+		else if (diff <= 8) score += 18;
+		else if (diff > 25) score -= 45;
+	}
+	return score;
+}
+
+function makeLyricsMetaKey(artist = "", title = "") {
+	const t = normBasic(cleanLyricsQueryField(title, { isTitle: true }));
+	if (!t) return "";
+	const a =
+		!artist || GENERIC_ARTIST_RE.test(String(artist).trim())
+			? ""
+			: normBasic(cleanLyricsQueryField(artist));
+	return `meta::${a}::${t}`;
+}
+
+function getLyricsFromServerDb(trackId, metaKey) {
+	if (!serverNanoDb.lyrics || typeof serverNanoDb.lyrics !== "object") {
+		serverNanoDb.lyrics = {};
+	}
+	if (trackId && serverNanoDb.lyrics[trackId]?.found) {
+		return serverNanoDb.lyrics[trackId];
+	}
+	if (metaKey && serverNanoDb.lyrics[metaKey]?.found) {
+		return serverNanoDb.lyrics[metaKey];
+	}
+	return null;
+}
+
+function saveLyricsToServerDb({ trackId = "", metaKey = "", data }) {
+	if (!data?.found) return;
+	if (!serverNanoDb.lyrics || typeof serverNanoDb.lyrics !== "object") {
+		serverNanoDb.lyrics = {};
+	}
+	const record = {
+		found: true,
+		synced: Boolean(
+			data.synced && Array.isArray(data.lines) && data.lines.length > 0,
+		),
+		instrumental: Boolean(data.instrumental),
+		source: String(data.source || "saved"),
+		trackName: String(data.trackName || ""),
+		artistName: String(data.artistName || ""),
+		lines: Array.isArray(data.lines) ? data.lines : [],
+		plainLines: Array.isArray(data.plainLines) ? data.plainLines : [],
+		cachedAt: Number(data.cachedAt) || Date.now(),
+	};
+	let changed = false;
+	if (trackId) {
+		serverNanoDb.lyrics[trackId] = record;
+		try {
+			fs.writeFileSync(
+				lyricsCachePath(`track::${trackId}`),
+				JSON.stringify(record),
+			);
+		} catch {}
+		redisClient
+			.hSet("musicx:lyrics", trackId, JSON.stringify(record))
+			.catch(() => {});
+		changed = true;
+	}
+	if (metaKey) {
+		serverNanoDb.lyrics[metaKey] = record;
+		try {
+			fs.writeFileSync(lyricsCachePath(metaKey), JSON.stringify(record));
+		} catch {}
+		changed = true;
+	}
+	if (changed) saveServerNanoDb();
+}
+
+const lyricsInFlight = new Map();
+
+async function fetchLyricsForTrack({
+	trackId = "",
+	filePath = "",
+	title = "",
+	artist = "",
+	album = "",
+	durationSec = 0,
+	refresh = false,
+}) {
+	const cleanTitle = cleanLyricsQueryField(title, { isTitle: true });
+	const cleanArtist =
+		!artist || GENERIC_ARTIST_RE.test(String(artist).trim())
+			? ""
+			: cleanLyricsQueryField(artist);
+	const cleanAlbum =
+		!album || GENERIC_ALBUM_RE.test(String(album).trim())
+			? ""
+			: cleanLyricsQueryField(album);
+	const metaKey = makeLyricsMetaKey(cleanArtist, cleanTitle);
+
+	// 1. Check local .lrc sidecar file right next to the audio file
+	if (filePath && fs.existsSync(filePath)) {
+		const sidecarLrc = filePath.replace(/\.[^/.]+$/, ".lrc");
+		if (fs.existsSync(sidecarLrc)) {
+			try {
+				const rawLrc = fs.readFileSync(sidecarLrc, "utf8");
+				const lines = parseLrcLyrics(rawLrc);
+				if (lines.length > 0) {
+					const localRes = {
+						found: true,
+						synced: true,
+						instrumental: false,
+						source: "local-lrc",
+						trackName: cleanTitle || title,
+						artistName: cleanArtist || artist,
+						lines,
+						plainLines: lines.map((l) => l.text).filter(Boolean),
+						cachedAt: Date.now(),
+					};
+					saveLyricsToServerDb({ trackId, metaKey, data: localRes });
+					return localRes;
+				}
+			} catch {}
+		}
+	}
+
+	// 2a. Check server NanoDB lyrics store first (instant, permanently persisted)
+	if (!refresh) {
+		const fromDb = getLyricsFromServerDb(trackId, metaKey);
+		if (fromDb) {
+			// Backfill trackId alias if matched by metaKey
+			if (trackId && !serverNanoDb.lyrics?.[trackId]?.found) {
+				saveLyricsToServerDb({ trackId, metaKey, data: fromDb });
+			}
+			return fromDb;
+		}
+	}
+
+	const cacheKey = trackId
+		? `track::${trackId}`
+		: metaKey || `meta::${normBasic(cleanArtist)}::${normBasic(cleanTitle)}`;
+	const cacheFile = lyricsCachePath(cacheKey);
+
+	// 2b. Disk cache check (unless refresh requested)
+	if (!refresh && fs.existsSync(cacheFile)) {
+		try {
+			const cached = JSON.parse(fs.readFileSync(cacheFile, "utf8"));
+			const ageMs = Date.now() - Number(cached?.cachedAt || 0);
+			// Keep found lyrics forever (and promote into serverNanoDb.lyrics); retry not-found after 12 hours
+			if (cached?.found) {
+				saveLyricsToServerDb({ trackId, metaKey, data: cached });
+				return cached;
+			}
+			if (ageMs < 12 * 60 * 60 * 1000) {
+				return cached;
+			}
+		} catch {}
+	}
+
+	if (!cleanTitle) {
+		return {
+			found: false,
+			synced: false,
+			instrumental: false,
+			source: "none",
+			lines: [],
+			plainLines: [],
+			cachedAt: Date.now(),
+		};
+	}
+
+	if (lyricsInFlight.has(cacheKey)) {
+		return lyricsInFlight.get(cacheKey);
+	}
+
+	const promise = (async () => {
+		const headers = {
+			"User-Agent": "MusicX/1.0 (https://github.com/io-manenti/musicx)",
+		};
+		const primaryArtist = cleanArtist
+			.split(/\s*(?:&|,|feat\.|ft\.|featuring|x)\s*/i)[0]
+			.trim();
+		const strippedTitle = cleanTitle.replace(/\s*\([^)]*\)\s*/g, " ").trim();
+
+		let bestMatch = null;
+		let source = "none";
+
+		// 3a. Exact lookup on LRCLIB
+		if (cleanArtist) {
+			try {
+				const qs = new URLSearchParams({
+					track_name: cleanTitle,
+					artist_name: cleanArtist,
+				});
+				if (cleanAlbum) qs.set("album_name", cleanAlbum);
+				if (Number.isFinite(durationSec) && durationSec > 10) {
+					qs.set("duration", String(Math.round(durationSec)));
+				}
+				const res = await fetch(`https://lrclib.net/api/get?${qs.toString()}`, {
+					headers,
+					signal: AbortSignal.timeout(8000),
+				});
+				if (res.ok) {
+					const data = await res.json();
+					if (data?.syncedLyrics || data?.plainLyrics || data?.instrumental) {
+						bestMatch = data;
+						source = "lrclib";
+					}
+				}
+			} catch {}
+		}
+
+		// 3b. Search LRCLIB with track + artist (and stripped title fallback)
+		if (!bestMatch?.syncedLyrics) {
+			const searchUrls = [];
+			if (cleanArtist) {
+				const p1 = new URLSearchParams({
+					track_name: cleanTitle,
+					artist_name: primaryArtist || cleanArtist,
+				});
+				searchUrls.push(`https://lrclib.net/api/search?${p1.toString()}`);
+				if (strippedTitle && strippedTitle !== cleanTitle) {
+					const p2 = new URLSearchParams({
+						track_name: strippedTitle,
+						artist_name: primaryArtist || cleanArtist,
+					});
+					searchUrls.push(`https://lrclib.net/api/search?${p2.toString()}`);
+				}
+			}
+			const qStr =
+				`${primaryArtist || cleanArtist} ${strippedTitle || cleanTitle}`.trim();
+			searchUrls.push(
+				`https://lrclib.net/api/search?${new URLSearchParams({ q: qStr }).toString()}`,
+			);
+
+			let bestScore = bestMatch
+				? scoreLrcCandidate(bestMatch, cleanTitle, cleanArtist, durationSec)
+				: -999;
+
+			for (const url of searchUrls) {
+				try {
+					const res = await fetch(url, {
+						headers,
+						signal: AbortSignal.timeout(8000),
+					});
+					if (!res.ok) continue;
+					const list = await res.json();
+					if (!Array.isArray(list)) continue;
+					for (const item of list) {
+						const sc = scoreLrcCandidate(
+							item,
+							cleanTitle,
+							cleanArtist,
+							durationSec,
+						);
+						if (sc > bestScore) {
+							bestScore = sc;
+							bestMatch = item;
+							source = "lrclib";
+						}
+					}
+					if (bestMatch?.syncedLyrics && bestScore >= 240) break;
+				} catch {}
+			}
+		}
+
+		let result = null;
+		if (bestMatch) {
+			const syncedLines = bestMatch.syncedLyrics
+				? parseLrcLyrics(bestMatch.syncedLyrics)
+				: [];
+			const plainLines = bestMatch.plainLyrics
+				? parsePlainLyrics(bestMatch.plainLyrics)
+				: syncedLines.map((l) => l.text);
+
+			result = {
+				found: Boolean(
+					syncedLines.length > 0 ||
+						plainLines.some((l) => l.length > 0) ||
+						bestMatch.instrumental,
+				),
+				synced: syncedLines.length > 0,
+				instrumental: Boolean(
+					bestMatch.instrumental &&
+						syncedLines.length === 0 &&
+						!plainLines.some((l) => l.length > 0),
+				),
+				source,
+				trackName: bestMatch.trackName || cleanTitle,
+				artistName: bestMatch.artistName || cleanArtist,
+				lines: syncedLines,
+				plainLines,
+				cachedAt: Date.now(),
+			};
+		}
+
+		// 3c. Fallback to lyrics.ovh for plain lyrics
+		if (!result?.found && (primaryArtist || cleanArtist)) {
+			try {
+				const ovhArtist = encodeURIComponent(primaryArtist || cleanArtist);
+				const ovhTitle = encodeURIComponent(strippedTitle || cleanTitle);
+				const res = await fetch(
+					`https://api.lyrics.ovh/v1/${ovhArtist}/${ovhTitle}`,
+					{
+						headers,
+						signal: AbortSignal.timeout(7000),
+					},
+				);
+				if (res.ok) {
+					const data = await res.json();
+					const plainLines = parsePlainLyrics(data?.lyrics || "");
+					if (plainLines.some((l) => l.length > 0)) {
+						result = {
+							found: true,
+							synced: false,
+							instrumental: false,
+							source: "lyrics.ovh",
+							trackName: cleanTitle,
+							artistName: cleanArtist,
+							lines: [],
+							plainLines,
+							cachedAt: Date.now(),
+						};
+					}
+				}
+			} catch {}
+		}
+
+		if (!result) {
+			result = {
+				found: false,
+				synced: false,
+				instrumental: false,
+				source: "none",
+				trackName: cleanTitle,
+				artistName: cleanArtist,
+				lines: [],
+				plainLines: [],
+				cachedAt: Date.now(),
+			};
+		}
+
+		if (result.found) {
+			saveLyricsToServerDb({ trackId, metaKey, data: result });
+		} else {
+			try {
+				fs.writeFileSync(cacheFile, JSON.stringify(result));
+			} catch {}
+		}
+		return result;
+	})().finally(() => {
+		lyricsInFlight.delete(cacheKey);
+	});
+
+	lyricsInFlight.set(cacheKey, promise);
+	return promise;
+}
+
+async function handleLyricsRequest(req, res) {
+	try {
+		const trackId = String(req.params.id || req.query.trackId || "").trim();
+		const refresh = req.query.refresh === "1" || req.query.refresh === "true";
+		let title = String(req.query.title || "").trim();
+		let artist = String(req.query.artist || "").trim();
+		let album = String(req.query.album || "").trim();
+		const durationSec = Number(req.query.duration || 0) || 0;
+		let filePath = "";
+
+		if (trackId) {
+			filePath =
+				(await redisClient.hGet("musicx:filemap", trackId).catch(() => "")) ||
+				"";
+			if (filePath && serverNanoDb.tracks?.[filePath]) {
+				const tr = serverNanoDb.tracks[filePath];
+				if (!title) title = tr.title || "";
+				if (!artist) artist = tr.artist || "";
+				if (!album) album = tr.album || "";
+			} else {
+				const found = Object.values(serverNanoDb.tracks || {}).find(
+					(t) => t?.id === trackId,
+				);
+				if (found) {
+					filePath = found.filePath || filePath;
+					if (!title) title = found.title || "";
+					if (!artist) artist = found.artist || "";
+					if (!album) album = found.album || "";
+				}
+			}
+		}
+
+		const data = await fetchLyricsForTrack({
+			trackId,
+			filePath,
+			title,
+			artist,
+			album,
+			durationSec,
+			refresh,
+		});
+		res.json(data);
+	} catch (err) {
+		console.error("Lyrics lookup error:", err);
+		res.status(500).json({ error: "Failed to fetch lyrics" });
+	}
+}
+
+app.get("/api/lyrics", requireAuth, handleLyricsRequest);
+app.get("/api/lyrics/:id", requireAuth, handleLyricsRequest);
+
+// Full synced lyrics DB export (for offline-first sync to Android & Web clients)
+app.get("/api/lyrics-db", requireAuth, async (_req, res) => {
+	try {
+		const all = serverNanoDb.lyrics || {};
+		const foundOnly = {};
+		for (const [key, val] of Object.entries(all)) {
+			if (val?.found) foundOnly[key] = val;
+		}
+		res.json({ lyrics: foundOnly });
+	} catch (err) {
+		console.error("Lyrics DB export error:", err);
+		res.status(500).json({ error: "Failed to load lyrics DB" });
+	}
+});
+
+// Save client-downloaded lyrics permanently into the server DB so all devices share them
+app.post("/api/lyrics/:id", requireAuth, async (req, res) => {
+	try {
+		const trackId = String(req.params.id || "").trim();
+		const body = req.body || {};
+		if (!trackId || !body.found) {
+			return res
+				.status(400)
+				.json({ error: "Valid trackId and found lyrics payload required" });
+		}
+		const metaKey = makeLyricsMetaKey(body.artistName, body.trackName);
+		saveLyricsToServerDb({ trackId, metaKey, data: body });
+		res.json({ success: true, lyrics: serverNanoDb.lyrics[trackId] });
+	} catch (err) {
+		console.error("Save lyrics error:", err);
+		res.status(500).json({ error: "Failed to save lyrics" });
+	}
+});
+
 const expoWebPath = path.join(__dirname, "web");
 const expoIndex = path.join(expoWebPath, "index.html");
 
@@ -2947,4 +3960,16 @@ app.get(/.*/, (req, res) => {
 
 app.listen(PORT, () => {
 	console.log(`MusicX Server running on http://localhost:${PORT}`);
+	setImmediate(() => {
+		try {
+			const pending = scanDirectoryRecursive(DEFAULT_MEDIA_ROOT).filter(
+				(t) => !t.processed,
+			);
+			if (pending.length > 0) {
+				processUnprocessedServerTracksInBackground(pending);
+			}
+		} catch (err) {
+			console.error("Startup NanoDB refresh error:", err);
+		}
+	});
 });

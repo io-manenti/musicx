@@ -275,3 +275,327 @@ export async function fetchListeningStats(requestedYear = null) {
 	}
 	return loadCachedListeningStats(targetYear);
 }
+
+// ============================================================================
+// PLAYLISTS API (SYNCED WITH SERVER + GRACEFUL LOCAL FALLBACK)
+// ============================================================================
+export async function fetchPlaylists() {
+	const data = await api("/api/playlists", { timeoutMs: 12000 });
+	return Array.isArray(data?.playlists) ? data.playlists : [];
+}
+
+export async function createPlaylistRemote(name, trackIds = []) {
+	return api("/api/playlists", {
+		method: "POST",
+		body: { name, trackIds },
+		timeoutMs: 12000,
+	});
+}
+
+export async function updatePlaylistRemote(playlistId, payload) {
+	return api(`/api/playlists/${encodeURIComponent(playlistId)}`, {
+		method: "PUT",
+		body: payload,
+		timeoutMs: 12000,
+	});
+}
+
+export async function addTracksToPlaylistRemote(playlistId, trackIds = []) {
+	return api(`/api/playlists/${encodeURIComponent(playlistId)}/tracks`, {
+		method: "POST",
+		body: { trackIds },
+		timeoutMs: 12000,
+	});
+}
+
+export async function removeTrackFromPlaylistRemote(playlistId, trackId) {
+	return api(
+		`/api/playlists/${encodeURIComponent(playlistId)}/tracks/${encodeURIComponent(trackId)}`,
+		{
+			method: "DELETE",
+			timeoutMs: 12000,
+		},
+	);
+}
+
+export async function deletePlaylistRemote(playlistId) {
+	return api(`/api/playlists/${encodeURIComponent(playlistId)}`, {
+		method: "DELETE",
+		timeoutMs: 12000,
+	});
+}
+
+// ============================================================================
+// LYRICS API (SERVER FIRST + DIRECT LRCLIB / LYRICS.OVH INTERNET FALLBACK)
+// ============================================================================
+function cleanLyricsField(raw = "", isTitle = false) {
+	let s = String(raw || "").trim();
+	if (isTitle) {
+		s = s
+			.replace(/^\d{1,2}\s*[-_.]\s*\d{1,3}\s+/, "")
+			.replace(/^\d{1,3}\s*[-_.)]?\s+/, "");
+	}
+	return s
+		.replace(
+			/\s*[([](official\s*(music\s*)?video|official\s*audio|lyric\s*video|lyrics|audio|remaster(ed)?(\s*\d{4})?|explicit|clean|deluxe(\s*edition)?|bonus\s*track|radio\s*edit|hd|hq|4k|mono|stereo)[^)\]]*[)\]]/gi,
+			"",
+		)
+		.replace(/[_]+/g, " ")
+		.replace(/\s+/g, " ")
+		.trim();
+}
+
+export function parseLrcClient(lrcText = "") {
+	const rawLines = String(lrcText || "").split(/\r?\n/);
+	let offsetMs = 0;
+	const parsed = [];
+	const timeTagRe = /\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?\]/g;
+
+	for (const rawLine of rawLines) {
+		const offsetMatch = rawLine.match(/^\[offset:\s*([+-]?\d+)\s*\]$/i);
+		if (offsetMatch) {
+			offsetMs = Number.parseInt(offsetMatch[1], 10) || 0;
+			continue;
+		}
+		if (/^\[(ar|ti|al|by|re|ve|length):/i.test(rawLine.trim())) continue;
+
+		const times = [];
+		let match = timeTagRe.exec(rawLine);
+		while (match !== null) {
+			const min = Number.parseInt(match[1], 10) || 0;
+			const sec = Number.parseInt(match[2], 10) || 0;
+			const fracStr = match[3] || "0";
+			const frac =
+				fracStr.length === 1
+					? Number.parseInt(fracStr, 10) / 10
+					: fracStr.length === 2
+						? Number.parseInt(fracStr, 10) / 100
+						: Number.parseInt(fracStr.slice(0, 3), 10) / 1000;
+			times.push(Math.max(0, min * 60 + sec + frac + offsetMs / 1000));
+			match = timeTagRe.exec(rawLine);
+		}
+		timeTagRe.lastIndex = 0;
+		if (times.length === 0) continue;
+		const text = rawLine.replace(timeTagRe, "").trim();
+		for (const timeSec of times) {
+			parsed.push({ timeSec: Math.round(timeSec * 1000) / 1000, text });
+		}
+	}
+
+	parsed.sort((a, b) => a.timeSec - b.timeSec);
+	const cleaned = [];
+	for (const line of parsed) {
+		if (
+			!line.text &&
+			cleaned.length > 0 &&
+			cleaned[cleaned.length - 1].text === ""
+		) {
+			continue;
+		}
+		cleaned.push(line);
+	}
+	return cleaned;
+}
+
+async function fetchLyricsDirectFromInternet(track, durationSec = 0) {
+	const title = cleanLyricsField(track?.title || "", true);
+	const artistRaw = String(track?.artist || "").trim();
+	const artist = /^(unknown|local artist|musicx|various artists)/i.test(
+		artistRaw,
+	)
+		? ""
+		: cleanLyricsField(artistRaw, false);
+	const album = cleanLyricsField(track?.album || "", false);
+	if (!title) {
+		return {
+			found: false,
+			synced: false,
+			instrumental: false,
+			source: "none",
+			lines: [],
+			plainLines: [],
+			cachedAt: Date.now(),
+		};
+	}
+
+	const primaryArtist = artist
+		.split(/\s*(?:&|,|feat\.|ft\.|featuring|x)\s*/i)[0]
+		.trim();
+	const strippedTitle = title.replace(/\s*\([^)]*\)\s*/g, " ").trim();
+
+	let best = null;
+	if (artist) {
+		try {
+			const qs = new URLSearchParams({
+				track_name: title,
+				artist_name: artist,
+			});
+			if (album) qs.set("album_name", album);
+			if (Number.isFinite(durationSec) && durationSec > 10) {
+				qs.set("duration", String(Math.round(durationSec)));
+			}
+			const res = await fetch(`https://lrclib.net/api/get?${qs.toString()}`);
+			if (res.ok) {
+				const data = await res.json();
+				if (data?.syncedLyrics || data?.plainLyrics || data?.instrumental) {
+					best = data;
+				}
+			}
+		} catch {}
+	}
+
+	if (!best?.syncedLyrics) {
+		const queries = [];
+		if (artist) {
+			queries.push(
+				`https://lrclib.net/api/search?${new URLSearchParams({
+					track_name: strippedTitle || title,
+					artist_name: primaryArtist || artist,
+				}).toString()}`,
+			);
+		}
+		queries.push(
+			`https://lrclib.net/api/search?${new URLSearchParams({
+				q: `${primaryArtist || artist} ${strippedTitle || title}`.trim(),
+			}).toString()}`,
+		);
+		for (const url of queries) {
+			try {
+				const res = await fetch(url);
+				if (!res.ok) continue;
+				const arr = await res.json();
+				if (!Array.isArray(arr) || arr.length === 0) continue;
+				const syncedPick = arr.find(
+					(x) => typeof x?.syncedLyrics === "string" && x.syncedLyrics.trim(),
+				);
+				const plainPick = arr.find(
+					(x) => typeof x?.plainLyrics === "string" && x.plainLyrics.trim(),
+				);
+				if (syncedPick) {
+					best = syncedPick;
+					break;
+				}
+				if (!best && plainPick) best = plainPick;
+			} catch {}
+		}
+	}
+
+	if (best) {
+		const lines = best.syncedLyrics ? parseLrcClient(best.syncedLyrics) : [];
+		const plainLines = best.plainLyrics
+			? String(best.plainLyrics)
+					.split(/\r?\n/)
+					.map((l) => l.trim())
+			: lines.map((l) => l.text);
+		return {
+			found: Boolean(
+				lines.length > 0 ||
+					plainLines.some((l) => l.length > 0) ||
+					best.instrumental,
+			),
+			synced: lines.length > 0,
+			instrumental: Boolean(
+				best.instrumental &&
+					lines.length === 0 &&
+					!plainLines.some((l) => l.length > 0),
+			),
+			source: "lrclib-direct",
+			trackName: best.trackName || title,
+			artistName: best.artistName || artist,
+			lines,
+			plainLines,
+			cachedAt: Date.now(),
+		};
+	}
+
+	if (primaryArtist || artist) {
+		try {
+			const res = await fetch(
+				`https://api.lyrics.ovh/v1/${encodeURIComponent(primaryArtist || artist)}/${encodeURIComponent(strippedTitle || title)}`,
+			);
+			if (res.ok) {
+				const data = await res.json();
+				const plainLines = String(data?.lyrics || "")
+					.split(/\r?\n/)
+					.map((l) => l.trim());
+				if (plainLines.some((l) => l.length > 0)) {
+					return {
+						found: true,
+						synced: false,
+						instrumental: false,
+						source: "lyrics.ovh-direct",
+						trackName: title,
+						artistName: artist,
+						lines: [],
+						plainLines,
+						cachedAt: Date.now(),
+					};
+				}
+			}
+		} catch {}
+	}
+
+	return {
+		found: false,
+		synced: false,
+		instrumental: false,
+		source: "none",
+		trackName: title,
+		artistName: artist,
+		lines: [],
+		plainLines: [],
+		cachedAt: Date.now(),
+	};
+}
+
+export async function fetchLyricsDbRemote() {
+	const data = await api("/api/lyrics-db", { timeoutMs: 15000 });
+	return data?.lyrics && typeof data.lyrics === "object" ? data.lyrics : {};
+}
+
+export async function saveLyricsRemote(trackId, lyricsData) {
+	if (!trackId || !lyricsData?.found) return null;
+	return api(`/api/lyrics/${encodeURIComponent(trackId)}`, {
+		method: "POST",
+		body: lyricsData,
+		timeoutMs: 12000,
+	});
+}
+
+export async function fetchLyrics(
+	track,
+	{ durationSec = 0, refresh = false } = {},
+) {
+	if (!track) return null;
+	if (isLoggedIn()) {
+		try {
+			const qs = new URLSearchParams();
+			if (track.title) qs.set("title", track.title);
+			if (track.artist) qs.set("artist", track.artist);
+			if (track.album) qs.set("album", track.album);
+			if (Number.isFinite(durationSec) && durationSec > 0) {
+				qs.set("duration", String(Math.round(durationSec)));
+			}
+			if (refresh) qs.set("refresh", "1");
+			const data = await api(
+				`/api/lyrics/${encodeURIComponent(track.id)}?${qs.toString()}`,
+				{ timeoutMs: 18000 },
+			);
+			if (data && typeof data === "object") {
+				return { ...data, savedOnServer: Boolean(data.found) };
+			}
+		} catch {
+			// Fall through to direct internet lyrics lookup (e.g. if server hasn't been redeployed yet)
+		}
+	}
+	const direct = await fetchLyricsDirectFromInternet(track, durationSec);
+	if (direct?.found && isLoggedIn()) {
+		try {
+			await saveLyricsRemote(track.id, direct);
+			return { ...direct, savedOnServer: true };
+		} catch {
+			return { ...direct, savedOnServer: false };
+		}
+	}
+	return direct;
+}

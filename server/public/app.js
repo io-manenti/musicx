@@ -39,6 +39,13 @@ const state = {
 	currentTrack: null,
 	isPlaying: false,
 	playbackRate: 1.0,
+	playlists: [],
+	musicsSubTab: "songs", // "songs" | "playlists"
+	openPlaylistId: null,
+	lyricsMode: false,
+	lyricsCache: {},
+	lyricsActiveIndex: -1,
+	lyricsUserScrolling: false,
 };
 
 const EQ_PRESETS = {
@@ -241,7 +248,10 @@ function buildMusicAlbumsFeed(tracks) {
 	const map = new Map();
 	for (const t of tracks) {
 		if (!isMusicOnlyTrack(t)) continue;
-		const key = `music::${(t.album || t.title).toLowerCase()}`;
+		const key = `music::${String(t.album || t.title || "")
+			.normalize("NFC")
+			.trim()
+			.toLowerCase()}`;
 		if (!map.has(key)) {
 			map.set(key, {
 				key,
@@ -315,6 +325,36 @@ async function loadInitialData() {
 			};
 		}
 		if (lib?.nanoDbStats) state.nanoDbStats = lib.nanoDbStats;
+
+		try {
+			const plData = await api("/api/playlists");
+			if (Array.isArray(plData?.playlists)) state.playlists = plData.playlists;
+		} catch {}
+
+		// Hydrate local lyrics DB from localStorage & sync with server DB
+		try {
+			const rawLocal = localStorage.getItem("musicx:lyrics_db");
+			if (rawLocal) {
+				const parsed = JSON.parse(rawLocal);
+				if (parsed && typeof parsed === "object") {
+					Object.assign(state.lyricsCache, parsed);
+				}
+			}
+		} catch {}
+		try {
+			const serverLyr = await api("/api/lyrics-db");
+			if (serverLyr?.lyrics && typeof serverLyr.lyrics === "object") {
+				for (const [k, v] of Object.entries(serverLyr.lyrics)) {
+					if (v?.found) state.lyricsCache[k] = v;
+				}
+				try {
+					localStorage.setItem(
+						"musicx:lyrics_db",
+						JSON.stringify(state.lyricsCache),
+					);
+				} catch {}
+			}
+		} catch {}
 
 		renderActiveTab();
 		const initialMusics = state.tracks.filter(isMusicOnlyTrack);
@@ -687,7 +727,16 @@ for (const el of [audioEl, videoEl]) {
 		document.getElementById("npTimeCurrent").textContent = formatTime(cur);
 		document.getElementById("npTimeRemaining").textContent =
 			`-${formatTime(Math.max(0, dur - cur))}`;
+		const lyricsSlider = document.getElementById("npLyricsSeekSlider");
+		if (lyricsSlider) lyricsSlider.value = pct;
+		const lyricsCurEl = document.getElementById("npLyricsTimeCurrent");
+		if (lyricsCurEl) lyricsCurEl.textContent = formatTime(cur);
+		const lyricsRemEl = document.getElementById("npLyricsTimeRemaining");
+		if (lyricsRemEl) {
+			lyricsRemEl.textContent = `-${formatTime(Math.max(0, dur - cur))}`;
+		}
 		updateNpActiveChapter(state.currentTrack);
+		updateActiveLyricLine(cur);
 
 		// Zero-delay Gapless transition: trigger next track right as track hits final 0.08s
 		if (
@@ -816,6 +865,8 @@ function updatePlayerUI() {
 	const svgContent = state.isPlaying ? PAUSE_SVG_PATH : PLAY_SVG_PATH;
 	document.getElementById("miniPlaySvg").innerHTML = svgContent;
 	document.getElementById("npPlaySvg").innerHTML = svgContent;
+	const lyricsPlaySvg = document.getElementById("npLyricsPlaySvg");
+	if (lyricsPlaySvg) lyricsPlaySvg.innerHTML = svgContent;
 
 	if (!t) return;
 
@@ -834,12 +885,35 @@ function updatePlayerUI() {
 	document.getElementById("miniArtist").textContent =
 		`${t.artist} • ${t.album}`;
 	document.getElementById("npTitle").textContent = t.title;
-	document.getElementById("npArtist").textContent =
+	const artistText =
 		t.artist && t.artist !== t.album ? t.artist : t.album || "";
+	document.getElementById("npArtist").textContent = artistText;
+
+	const lyricsBgImg = document.getElementById("npLyricsBgImg");
+	if (lyricsBgImg) lyricsBgImg.src = coverUri;
+	const lyricsThumb = document.getElementById("npLyricsCoverThumb");
+	if (lyricsThumb) lyricsThumb.src = coverUri;
+	const lyricsTitleEl = document.getElementById("npLyricsTitle");
+	if (lyricsTitleEl) lyricsTitleEl.textContent = t.title;
+	const lyricsArtistEl = document.getElementById("npLyricsArtist");
+	if (lyricsArtistEl) lyricsArtistEl.textContent = artistText;
+
+	const isMusic = isMusicOnlyTrack(t);
+	const musicActionsEl = document.getElementById("npMusicActions");
+	if (musicActionsEl) musicActionsEl.classList.toggle("hidden", !isMusic);
+	if (!isMusic && state.lyricsMode) {
+		setLyricsMode(false);
+	} else if (isMusic && state.lyricsMode && lyricsLoadedTrackId !== t.id) {
+		loadLyricsForCurrentTrack();
+	}
 
 	const heartPath = document.querySelector("#npHeartSvg path");
 	if (heartPath) {
 		heartPath.setAttribute("fill", t.favorite ? "#00E676" : "none");
+	}
+	const lyricsHeartPath = document.querySelector("#npLyricsHeartSvg path");
+	if (lyricsHeartPath) {
+		lyricsHeartPath.setAttribute("fill", t.favorite ? "#00E676" : "none");
 	}
 
 	renderNpChapters(t);
@@ -915,21 +989,279 @@ function renderActiveTab() {
 
 	const tracks = allCombinedTracks();
 
-	// 1. TAB: MUSICS (Minimalist full list scroll feed of ONLY music tracks — no audiobooks or videos)
+	// 1. TAB: MUSICS (All Songs + Custom Playlists)
 	if (state.activeTab === "musics") {
 		const musicTracks = tracks.filter(isMusicOnlyTrack);
-		tabContentArea.innerHTML = `
-			<div class="m3-feed-header">
-				<span class="m3-feed-count">${musicTracks.length} musics • Gapless 0ms</span>
-				<button type="button" id="btnPlayAll" class="m3-btn-tonal">Play All</button>
+		const allTracksById = new Map(
+			[...state.localTracks, ...state.tracks].map((tr) => [tr.id, tr]),
+		);
+
+		const subTabsHtml = `
+			<div class="m3-subtab-row">
+				<button type="button" class="m3-subtab-pill ${state.musicsSubTab === "songs" ? "active" : ""}" data-musics-subtab="songs">
+					Songs (${musicTracks.length})
+				</button>
+				<button type="button" class="m3-subtab-pill ${state.musicsSubTab === "playlists" ? "active" : ""}" data-musics-subtab="playlists">
+					<svg viewBox="0 0 24 24" width="16" height="16" fill="none" aria-hidden="true">
+						<line x1="4" y1="7" x2="15" y2="7" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+						<line x1="4" y1="12" x2="15" y2="12" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+						<line x1="4" y1="17" x2="11" y2="17" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+						<path d="M17.5 16.5V10.5L21 9.5" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+						<circle cx="15.8" cy="17" r="2.1" fill="currentColor"/>
+					</svg>
+					Playlists (${state.playlists.length})
+				</button>
 			</div>
-			<div class="m3-list-feed">${renderTrackFeedHtml(musicTracks)}</div>
 		`;
-		document.getElementById("btnPlayAll")?.addEventListener("click", () => {
-			if (musicTracks.length > 0)
-				selectTrack(musicTracks[0], true, musicTracks);
+
+		if (state.musicsSubTab === "songs") {
+			tabContentArea.innerHTML = `
+				${subTabsHtml}
+				<div class="m3-feed-header">
+					<span class="m3-feed-count">${musicTracks.length} musics • Gapless 0ms</span>
+					<button type="button" id="btnPlayAll" class="m3-btn-tonal">Play All</button>
+				</div>
+				<div class="m3-list-feed">${renderTrackFeedHtml(musicTracks)}</div>
+			`;
+			document.getElementById("btnPlayAll")?.addEventListener("click", () => {
+				if (musicTracks.length > 0)
+					selectTrack(musicTracks[0], true, musicTracks);
+			});
+			bindTrackItemClicks(musicTracks);
+		} else {
+			const q = state.searchQuery.trim().toLowerCase();
+			const resolvedPlaylists = state.playlists
+				.map((pl) => {
+					const plTracks = (pl.trackIds || [])
+						.map((id) => allTracksById.get(id))
+						.filter(Boolean);
+					return { ...pl, tracks: plTracks };
+				})
+				.filter((pl) => {
+					if (!q) return true;
+					if (
+						String(pl.name || "")
+							.toLowerCase()
+							.includes(q)
+					)
+						return true;
+					return pl.tracks.some(
+						(tr) =>
+							tr.title.toLowerCase().includes(q) ||
+							tr.artist.toLowerCase().includes(q) ||
+							tr.album.toLowerCase().includes(q),
+					);
+				});
+
+			const openedPl = resolvedPlaylists.find(
+				(p) => p.id === state.openPlaylistId,
+			);
+
+			if (openedPl) {
+				const rowsHtml = openedPl.tracks
+					.map((tr, idx) => {
+						const isCurrent = state.currentTrack?.id === tr.id;
+						const coverUri =
+							tr.coverUri ||
+							generateFallbackCoverSvg({
+								title: tr.title,
+								artist: tr.artist,
+								album: tr.album,
+								mediaType: tr.mediaType,
+							});
+						return `
+						<div class="m3-track-item ${isCurrent ? "playing" : ""}" data-id="${tr.id}">
+							<img src="${coverUri}" class="m3-track-cover" alt="${escapeHtml(tr.album)}" loading="lazy" />
+							<div style="min-width:0;">
+								<div class="m3-track-title">${idx + 1}. ${escapeHtml(tr.title)}</div>
+								<div class="m3-track-sub">${escapeHtml(tr.artist)} • ${escapeHtml(tr.album)}</div>
+							</div>
+							<button type="button" class="m3-playlist-row-remove" data-remove-pl-track="${tr.id}" title="Remove from playlist" aria-label="Remove song">
+								<svg viewBox="0 0 24 24" width="16" height="16" fill="none" aria-hidden="true">
+									<path d="M6 6L18 18M18 6L6 18" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+								</svg>
+							</button>
+						</div>`;
+					})
+					.join("");
+
+				tabContentArea.innerHTML = `
+					${subTabsHtml}
+					<div class="m3-feed-header">
+						<button type="button" id="btnBackToPlaylists" class="m3-btn-tonal">← Playlists</button>
+						<div style="display:flex;gap:8px;align-items:center;">
+							<button type="button" id="btnRenamePlaylist" class="m3-btn-tonal">Rename</button>
+							<button type="button" id="btnDeletePlaylist" class="m3-btn-text" style="color:#F2B8B5;">Delete</button>
+						</div>
+					</div>
+					<div class="m3-playlist-hero">
+						${renderPlaylistCoverHtml(openedPl.tracks, true)}
+						<div style="min-width:0;flex:1;">
+							<div class="m3-playlist-hero-title">${escapeHtml(openedPl.name)}</div>
+							<div class="m3-playlist-hero-sub">${openedPl.tracks.length} ${openedPl.tracks.length === 1 ? "song" : "songs"}</div>
+							<div class="m3-playlist-hero-actions">
+								<button type="button" id="btnPlayOpenPlaylist" class="m3-btn-emerald" ${openedPl.tracks.length === 0 ? "disabled" : ""}>Play Playlist</button>
+								<button type="button" id="btnAddSongsOpenPlaylist" class="m3-btn-tonal">+ Add Songs</button>
+							</div>
+						</div>
+					</div>
+					${
+						openedPl.tracks.length === 0
+							? `<div class="m3-playlist-empty-card"><div style="font-weight:600;">No songs yet</div><div style="font-size:13.5px;color:var(--md-sys-color-on-surface-variant);">Click "+ Add Songs" to add music to this playlist.</div></div>`
+							: `<div class="m3-list-feed">${rowsHtml}</div>`
+					}
+				`;
+
+				document
+					.getElementById("btnBackToPlaylists")
+					?.addEventListener("click", () => {
+						state.openPlaylistId = null;
+						renderActiveTab();
+					});
+				document
+					.getElementById("btnPlayOpenPlaylist")
+					?.addEventListener("click", () => {
+						if (openedPl.tracks.length > 0) {
+							selectTrack(openedPl.tracks[0], true, openedPl.tracks);
+						}
+					});
+				document
+					.getElementById("btnAddSongsOpenPlaylist")
+					?.addEventListener("click", () => {
+						openPlaylistModal({ mode: "addSongs", playlist: openedPl });
+					});
+				document
+					.getElementById("btnRenamePlaylist")
+					?.addEventListener("click", () => {
+						openPlaylistModal({ mode: "edit", playlist: openedPl });
+					});
+				document
+					.getElementById("btnDeletePlaylist")
+					?.addEventListener("click", async () => {
+						if (!confirm(`Delete playlist "${openedPl.name}"?`)) return;
+						try {
+							const res = await api(
+								`/api/playlists/${encodeURIComponent(openedPl.id)}`,
+								{ method: "DELETE" },
+							);
+							if (Array.isArray(res?.playlists)) {
+								state.playlists = res.playlists;
+							} else {
+								state.playlists = state.playlists.filter(
+									(p) => p.id !== openedPl.id,
+								);
+							}
+							state.openPlaylistId = null;
+							renderActiveTab();
+						} catch {}
+					});
+				tabContentArea
+					.querySelectorAll("[data-remove-pl-track]")
+					.forEach((btn) => {
+						btn.addEventListener("click", async (e) => {
+							e.stopPropagation();
+							const tid = btn.dataset.removePlTrack;
+							try {
+								const res = await api(
+									`/api/playlists/${encodeURIComponent(openedPl.id)}/tracks/${encodeURIComponent(tid)}`,
+									{ method: "DELETE" },
+								);
+								if (Array.isArray(res?.playlists)) {
+									state.playlists = res.playlists;
+								}
+								renderActiveTab();
+							} catch {}
+						});
+					});
+				bindTrackItemClicks(openedPl.tracks);
+			} else {
+				const cardsHtml = resolvedPlaylists
+					.map(
+						(pl) => `
+					<div class="m3-track-item" data-open-playlist="${pl.id}">
+						${renderPlaylistCoverHtml(pl.tracks, false)}
+						<div style="min-width:0;">
+							<div class="m3-track-title">${escapeHtml(pl.name)}</div>
+							<div class="m3-track-sub">${pl.tracks.length} ${pl.tracks.length === 1 ? "song" : "songs"}</div>
+						</div>
+						${
+							pl.tracks.length > 0
+								? `<button type="button" class="m3-playlist-row-action" data-quick-play-pl="${pl.id}" title="Play ${escapeHtml(pl.name)}" aria-label="Play playlist">
+									<svg viewBox="0 0 24 24" width="18" height="18" fill="none" aria-hidden="true">
+										<path d="M7 5.5L18.5 12L7 18.5V5.5Z" fill="currentColor"/>
+									</svg>
+								</button>`
+								: `<span class="m3-chip">Empty</span>`
+						}
+					</div>`,
+					)
+					.join("");
+
+				tabContentArea.innerHTML = `
+					${subTabsHtml}
+					<div class="m3-feed-header">
+						<span class="m3-feed-count">${resolvedPlaylists.length} ${resolvedPlaylists.length === 1 ? "playlist" : "playlists"}</span>
+						<button type="button" id="btnNewPlaylist" class="m3-btn-emerald">+ New Playlist</button>
+					</div>
+					${
+						resolvedPlaylists.length === 0
+							? `<div class="m3-playlist-empty-card">
+								<div class="m3-playlist-cover-empty large">
+									<svg viewBox="0 0 24 24" width="34" height="34" fill="none" aria-hidden="true">
+										<line x1="4" y1="7" x2="15" y2="7" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+										<line x1="4" y1="12" x2="15" y2="12" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+										<line x1="4" y1="17" x2="11" y2="17" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+										<path d="M17.5 16.5V10.5L21 9.5" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+										<circle cx="15.8" cy="17" r="2.1" fill="currentColor"/>
+									</svg>
+								</div>
+								<div style="font-size:18px;font-weight:600;margin-top:6px;">Create your first playlist</div>
+								<div style="font-size:13.5px;color:var(--md-sys-color-on-surface-variant);max-width:300px;">Give it a name and pick songs from your library to play anytime.</div>
+								<button type="button" id="btnNewPlaylistEmpty" class="m3-btn-emerald" style="margin-top:6px;">+ Create Playlist</button>
+							</div>`
+							: `<div class="m3-list-feed">${cardsHtml}</div>`
+					}
+				`;
+
+				const onNew = () => openPlaylistModal({ mode: "create" });
+				document
+					.getElementById("btnNewPlaylist")
+					?.addEventListener("click", onNew);
+				document
+					.getElementById("btnNewPlaylistEmpty")
+					?.addEventListener("click", onNew);
+
+				tabContentArea
+					.querySelectorAll("[data-open-playlist]")
+					.forEach((row) => {
+						row.addEventListener("click", () => {
+							state.openPlaylistId = row.dataset.openPlaylist;
+							renderActiveTab();
+						});
+					});
+				tabContentArea
+					.querySelectorAll("[data-quick-play-pl]")
+					.forEach((btn) => {
+						btn.addEventListener("click", (e) => {
+							e.stopPropagation();
+							const pl = resolvedPlaylists.find(
+								(p) => p.id === btn.dataset.quickPlayPl,
+							);
+							if (pl?.tracks?.length) {
+								selectTrack(pl.tracks[0], true, pl.tracks);
+							}
+						});
+					});
+			}
+		}
+
+		tabContentArea.querySelectorAll("[data-musics-subtab]").forEach((btn) => {
+			btn.addEventListener("click", () => {
+				state.musicsSubTab = btn.dataset.musicsSubtab;
+				if (state.musicsSubTab === "songs") state.openPlaylistId = null;
+				renderActiveTab();
+			});
 		});
-		bindTrackItemClicks(musicTracks);
 		return;
 	}
 
@@ -2230,11 +2562,522 @@ document
 		document.getElementById("nowPlayingModal").classList.remove("hidden");
 	});
 document.getElementById("closeNowPlayingBtn").addEventListener("click", () => {
+	setLyricsMode(false);
 	document.getElementById("nowPlayingModal").classList.add("hidden");
 });
 document
 	.getElementById("npFavoriteBtn")
 	.addEventListener("click", () => toggleFavorite(state.currentTrack));
+
+// ============================================================================
+// PLAYLIST MODALS & HELPERS (WEB)
+// ============================================================================
+function renderPlaylistCoverHtml(plTracks = [], large = false) {
+	const sizeCls = large ? " large" : "";
+	const unique = [];
+	const seen = new Set();
+	for (const tr of plTracks) {
+		if (tr?.coverUri && !seen.has(tr.coverUri)) {
+			seen.add(tr.coverUri);
+			unique.push(tr.coverUri);
+			if (unique.length === 4) break;
+		}
+	}
+	if (unique.length === 0) {
+		return `<div class="m3-playlist-cover-empty${sizeCls}">
+			<svg viewBox="0 0 24 24" width="${large ? 34 : 22}" height="${large ? 34 : 22}" fill="none" aria-hidden="true">
+				<line x1="4" y1="7" x2="15" y2="7" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+				<line x1="4" y1="12" x2="15" y2="12" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+				<line x1="4" y1="17" x2="11" y2="17" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+				<path d="M17.5 16.5V10.5L21 9.5" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+				<circle cx="15.8" cy="17" r="2.1" fill="currentColor"/>
+			</svg>
+		</div>`;
+	}
+	if (unique.length < 4) {
+		return `<img src="${unique[0]}" class="m3-playlist-cover-single${sizeCls}" alt="Playlist cover" loading="lazy" />`;
+	}
+	return `<div class="m3-playlist-cover-collage${sizeCls}">${unique
+		.map((u) => `<img src="${u}" alt="" loading="lazy" />`)
+		.join("")}</div>`;
+}
+
+const playlistModalEl = document.getElementById("playlistModal");
+const playlistModalState = {
+	mode: "create", // "create" | "edit" | "addSongs"
+	targetId: null,
+	selectedIds: new Set(),
+	search: "",
+};
+
+function renderPlaylistSongPicker() {
+	const listEl = document.getElementById("playlistSongPickerList");
+	const countEl = document.getElementById("playlistSelectedCount");
+	if (!listEl) return;
+	if (countEl) {
+		countEl.textContent = `Select songs (${playlistModalState.selectedIds.size} selected)`;
+	}
+	const q = playlistModalState.search.trim().toLowerCase();
+	const songs = [...state.localTracks, ...state.tracks]
+		.filter(isMusicOnlyTrack)
+		.filter(
+			(tr) =>
+				!q ||
+				tr.title.toLowerCase().includes(q) ||
+				tr.artist.toLowerCase().includes(q) ||
+				tr.album.toLowerCase().includes(q),
+		);
+
+	if (songs.length === 0) {
+		listEl.innerHTML = `<div style="text-align:center;padding:20px;color:var(--md-sys-color-on-surface-variant);font-size:13.5px;">No matching songs found.</div>`;
+		return;
+	}
+
+	listEl.innerHTML = songs
+		.map((tr) => {
+			const checked = playlistModalState.selectedIds.has(tr.id);
+			const coverUri =
+				tr.coverUri ||
+				generateFallbackCoverSvg({
+					title: tr.title,
+					artist: tr.artist,
+					album: tr.album,
+					mediaType: tr.mediaType,
+				});
+			return `
+			<button type="button" class="m3-picker-row ${checked ? "checked" : ""}" data-pick-song="${tr.id}">
+				<span class="m3-picker-check">${checked ? "✓" : ""}</span>
+				<img src="${coverUri}" class="m3-picker-cover" alt="" loading="lazy" />
+				<div style="min-width:0;flex:1;">
+					<div class="m3-track-title" style="font-size:14px;">${escapeHtml(tr.title)}</div>
+					<div class="m3-track-sub" style="font-size:12px;">${escapeHtml(tr.artist)} • ${escapeHtml(tr.album)}</div>
+				</div>
+			</button>`;
+		})
+		.join("");
+
+	listEl.querySelectorAll("[data-pick-song]").forEach((btn) => {
+		btn.addEventListener("click", () => {
+			const id = btn.dataset.pickSong;
+			if (playlistModalState.selectedIds.has(id)) {
+				playlistModalState.selectedIds.delete(id);
+			} else {
+				playlistModalState.selectedIds.add(id);
+			}
+			renderPlaylistSongPicker();
+		});
+	});
+}
+
+function openPlaylistModal({
+	mode = "create",
+	playlist = null,
+	initialTrackIds = [],
+} = {}) {
+	playlistModalState.mode = mode;
+	playlistModalState.targetId = playlist?.id || null;
+	playlistModalState.selectedIds = new Set(
+		playlist ? playlist.trackIds || [] : initialTrackIds,
+	);
+	playlistModalState.search = "";
+
+	const titleEl = document.getElementById("playlistModalTitle");
+	const nameWrap = document.getElementById("playlistNameFieldWrap");
+	const nameInput = document.getElementById("playlistNameInput");
+	const searchInput = document.getElementById("playlistSongSearchInput");
+	const saveBtn = document.getElementById("savePlaylistModalBtn");
+
+	if (titleEl) {
+		titleEl.textContent =
+			mode === "create"
+				? "Create Playlist"
+				: mode === "edit"
+					? "Edit Playlist"
+					: "Add Songs";
+	}
+	if (nameWrap) nameWrap.classList.toggle("hidden", mode === "addSongs");
+	if (nameInput) nameInput.value = playlist?.name || "";
+	if (searchInput) searchInput.value = "";
+	if (saveBtn) {
+		saveBtn.textContent =
+			mode === "create" ? "Create Playlist" : "Save Changes";
+	}
+
+	renderPlaylistSongPicker();
+	playlistModalEl?.classList.remove("hidden");
+	if (mode !== "addSongs") setTimeout(() => nameInput?.focus(), 60);
+}
+
+function closePlaylistModal() {
+	playlistModalEl?.classList.add("hidden");
+}
+
+document
+	.getElementById("closePlaylistModalBtn")
+	?.addEventListener("click", closePlaylistModal);
+document
+	.getElementById("cancelPlaylistModalBtn")
+	?.addEventListener("click", closePlaylistModal);
+playlistModalEl?.addEventListener("click", (e) => {
+	if (e.target === playlistModalEl) closePlaylistModal();
+});
+document
+	.getElementById("playlistSongSearchInput")
+	?.addEventListener("input", (e) => {
+		playlistModalState.search = e.target.value || "";
+		renderPlaylistSongPicker();
+	});
+
+document
+	.getElementById("savePlaylistModalBtn")
+	?.addEventListener("click", async () => {
+		const nameInput = document.getElementById("playlistNameInput");
+		const name = String(nameInput?.value || "").trim();
+		if (playlistModalState.mode !== "addSongs" && !name) {
+			nameInput?.focus();
+			return;
+		}
+		const trackIds = [...playlistModalState.selectedIds];
+		try {
+			if (playlistModalState.mode === "create") {
+				const res = await api("/api/playlists", {
+					method: "POST",
+					body: { name, trackIds },
+				});
+				if (Array.isArray(res?.playlists)) state.playlists = res.playlists;
+				state.activeTab = "musics";
+				state.musicsSubTab = "playlists";
+				if (res?.playlist?.id) state.openPlaylistId = res.playlist.id;
+			} else if (playlistModalState.targetId) {
+				const body =
+					playlistModalState.mode === "addSongs"
+						? { trackIds }
+						: { name, trackIds };
+				const res = await api(
+					`/api/playlists/${encodeURIComponent(playlistModalState.targetId)}`,
+					{ method: "PUT", body },
+				);
+				if (Array.isArray(res?.playlists)) state.playlists = res.playlists;
+			}
+			closePlaylistModal();
+			renderActiveTab();
+		} catch (err) {
+			alert(`Failed to save playlist: ${err.message}`);
+		}
+	});
+
+const addToPlaylistModalEl = document.getElementById("addToPlaylistModal");
+let addToPlaylistTargetTrack = null;
+
+function openAddToPlaylistModal(track) {
+	if (!track) return;
+	addToPlaylistTargetTrack = track;
+	renderAddToPlaylistList();
+	addToPlaylistModalEl?.classList.remove("hidden");
+}
+
+function closeAddToPlaylistModal() {
+	addToPlaylistModalEl?.classList.add("hidden");
+	addToPlaylistTargetTrack = null;
+}
+
+function renderAddToPlaylistList() {
+	const listEl = document.getElementById("addToPlaylistList");
+	if (!listEl || !addToPlaylistTargetTrack) return;
+	const allTracksById = new Map(
+		[...state.localTracks, ...state.tracks].map((tr) => [tr.id, tr]),
+	);
+	if (state.playlists.length === 0) {
+		listEl.innerHTML = `<div style="text-align:center;padding:22px;color:var(--md-sys-color-on-surface-variant);font-size:13.5px;">No playlists yet. Click "+ New Playlist with This Song" above.</div>`;
+		return;
+	}
+	listEl.innerHTML = state.playlists
+		.map((pl) => {
+			const checked = (pl.trackIds || []).includes(addToPlaylistTargetTrack.id);
+			const plTracks = (pl.trackIds || [])
+				.map((id) => allTracksById.get(id))
+				.filter(Boolean);
+			return `
+			<button type="button" class="m3-picker-row ${checked ? "checked" : ""}" data-toggle-track-pl="${pl.id}">
+				<span class="m3-picker-check">${checked ? "✓" : ""}</span>
+				<div style="min-width:0;flex:1;">
+					<div class="m3-track-title" style="font-size:14.5px;">${escapeHtml(pl.name)}</div>
+					<div class="m3-track-sub" style="font-size:12px;">${plTracks.length} ${plTracks.length === 1 ? "song" : "songs"}</div>
+				</div>
+			</button>`;
+		})
+		.join("");
+
+	listEl.querySelectorAll("[data-toggle-track-pl]").forEach((btn) => {
+		btn.addEventListener("click", async () => {
+			const plId = btn.dataset.toggleTrackPl;
+			const pl = state.playlists.find((p) => p.id === plId);
+			if (!pl || !addToPlaylistTargetTrack) return;
+			const inPl = (pl.trackIds || []).includes(addToPlaylistTargetTrack.id);
+			try {
+				const res = inPl
+					? await api(
+							`/api/playlists/${encodeURIComponent(plId)}/tracks/${encodeURIComponent(addToPlaylistTargetTrack.id)}`,
+							{ method: "DELETE" },
+						)
+					: await api(`/api/playlists/${encodeURIComponent(plId)}/tracks`, {
+							method: "POST",
+							body: { trackIds: [addToPlaylistTargetTrack.id] },
+						});
+				if (Array.isArray(res?.playlists)) state.playlists = res.playlists;
+				renderAddToPlaylistList();
+				if (
+					state.activeTab === "musics" &&
+					state.musicsSubTab === "playlists"
+				) {
+					renderActiveTab();
+				}
+			} catch {}
+		});
+	});
+}
+
+document
+	.getElementById("closeAddToPlaylistBtn")
+	?.addEventListener("click", closeAddToPlaylistModal);
+addToPlaylistModalEl?.addEventListener("click", (e) => {
+	if (e.target === addToPlaylistModalEl) closeAddToPlaylistModal();
+});
+document
+	.getElementById("newPlaylistFromTrackBtn")
+	?.addEventListener("click", () => {
+		const tid = addToPlaylistTargetTrack?.id;
+		closeAddToPlaylistModal();
+		setLyricsMode(false);
+		document.getElementById("nowPlayingModal")?.classList.add("hidden");
+		openPlaylistModal({ mode: "create", initialTrackIds: tid ? [tid] : [] });
+	});
+
+// ============================================================================
+// APPLE MUSIC-STYLE LIVE LYRICS ENGINE (WEB)
+// ============================================================================
+let lyricsLoadedTrackId = null;
+let lyricsScrollResumeTimer = null;
+
+function setLyricsMode(enabled) {
+	const modal = document.getElementById("nowPlayingModal");
+	const lyricsView = document.getElementById("npLyricsView");
+	const next = Boolean(enabled && isMusicOnlyTrack(state.currentTrack));
+	state.lyricsMode = next;
+	modal?.classList.toggle("lyrics-mode", next);
+	lyricsView?.classList.toggle("hidden", !next);
+	if (next) {
+		state.lyricsActiveIndex = -1;
+		state.lyricsUserScrolling = false;
+		loadLyricsForCurrentTrack();
+	}
+}
+
+function renderLyricsStage(data, { loading = false, error = false } = {}) {
+	const scrollEl = document.getElementById("npLyricsScroll");
+	if (!scrollEl) return;
+
+	if (loading) {
+		scrollEl.innerHTML = `<div class="m3-lyrics-state">
+			<div class="m3-lyrics-dots"><span></span><span></span><span></span></div>
+			<div class="m3-lyrics-state-sub">Downloading lyrics…</div>
+		</div>`;
+		return;
+	}
+
+	if (error || !data?.found) {
+		scrollEl.innerHTML = `<div class="m3-lyrics-state">
+			<div class="m3-lyrics-state-title">Lyrics Unavailable</div>
+			<div class="m3-lyrics-state-sub">We couldn't find lyrics for "${escapeHtml(state.currentTrack?.title || "")}" right now.</div>
+			<button type="button" id="npLyricsRetryBtn" class="m3-np-action-chip" style="margin-top:10px;">Try Again</button>
+		</div>`;
+		document
+			.getElementById("npLyricsRetryBtn")
+			?.addEventListener("click", () => loadLyricsForCurrentTrack(true));
+		return;
+	}
+
+	if (data.instrumental) {
+		scrollEl.innerHTML = `<div class="m3-lyrics-state">
+			<div class="m3-lyrics-dots"><span></span><span></span><span></span></div>
+			<div class="m3-lyrics-state-title">Instrumental</div>
+			<div class="m3-lyrics-state-sub">Enjoy the music — this track has no vocals.</div>
+		</div>`;
+		return;
+	}
+
+	if (data.synced && Array.isArray(data.lines) && data.lines.length > 0) {
+		const linesHtml = data.lines
+			.map((line, idx) =>
+				line.text
+					? `<button type="button" class="m3-lyric-line" data-lyric-idx="${idx}" data-lyric-time="${line.timeSec}">${escapeHtml(line.text)}</button>`
+					: `<div class="m3-lyric-line m3-lyric-break" data-lyric-idx="${idx}" data-lyric-time="${line.timeSec}"><div class="m3-lyrics-dots"><span></span><span></span><span></span></div></div>`,
+			)
+			.join("");
+		scrollEl.innerHTML = `${linesHtml}<div class="m3-lyrics-credit">Synced lyrics · Click any line to jump</div>`;
+		scrollEl.querySelectorAll("[data-lyric-time]").forEach((btn) => {
+			btn.addEventListener("click", () => {
+				const seekSec = Number(btn.dataset.lyricTime) || 0;
+				const el = activeMediaElement();
+				el.currentTime = seekSec;
+				state.lyricsUserScrolling = false;
+				state.lyricsActiveIndex = -1;
+				if (el.paused) togglePlayPause();
+				updateActiveLyricLine(seekSec);
+			});
+		});
+		state.lyricsActiveIndex = -1;
+		updateActiveLyricLine(activeMediaElement().currentTime || 0);
+		return;
+	}
+
+	const plainHtml = (data.plainLines || [])
+		.map((line) =>
+			line
+				? `<div class="m3-lyric-line plain">${escapeHtml(line)}</div>`
+				: `<div class="m3-lyric-spacer"></div>`,
+		)
+		.join("");
+	scrollEl.innerHTML = `${plainHtml}<div class="m3-lyrics-credit">Lyrics · Scroll to read</div>`;
+}
+
+async function loadLyricsForCurrentTrack(refresh = false) {
+	const t = state.currentTrack;
+	if (!t || !isMusicOnlyTrack(t)) return;
+	lyricsLoadedTrackId = t.id;
+
+	if (!refresh && state.lyricsCache[t.id]?.found) {
+		renderLyricsStage(state.lyricsCache[t.id]);
+		return;
+	}
+
+	renderLyricsStage(null, { loading: true });
+	try {
+		const qs = new URLSearchParams();
+		if (t.title) qs.set("title", t.title);
+		if (t.artist) qs.set("artist", t.artist);
+		if (t.album) qs.set("album", t.album);
+		const dur = audioEl.duration || t.progress?.durationSec || 0;
+		if (Number.isFinite(dur) && dur > 0)
+			qs.set("duration", String(Math.round(dur)));
+		if (refresh) qs.set("refresh", "1");
+
+		const data = await api(
+			`/api/lyrics/${encodeURIComponent(t.id)}?${qs.toString()}`,
+		);
+		if (data?.found || !state.lyricsCache[t.id]?.found) {
+			state.lyricsCache[t.id] = data;
+			if (data?.found) {
+				try {
+					localStorage.setItem(
+						"musicx:lyrics_db",
+						JSON.stringify(state.lyricsCache),
+					);
+				} catch {}
+			}
+		}
+		if (state.currentTrack?.id === t.id && state.lyricsMode) {
+			renderLyricsStage(data);
+		}
+	} catch {
+		if (state.currentTrack?.id === t.id && state.lyricsMode) {
+			renderLyricsStage(null, { error: true });
+		}
+	}
+}
+
+function updateActiveLyricLine(curSec) {
+	if (!state.lyricsMode || !state.currentTrack) return;
+	const data = state.lyricsCache[state.currentTrack.id];
+	if (!data?.synced || !Array.isArray(data.lines) || data.lines.length === 0) {
+		return;
+	}
+	const tSec = curSec + 0.15;
+	let nextIdx = -1;
+	for (let i = 0; i < data.lines.length; i++) {
+		if (tSec >= data.lines[i].timeSec) nextIdx = i;
+		else break;
+	}
+	if (nextIdx === state.lyricsActiveIndex) return;
+	state.lyricsActiveIndex = nextIdx;
+
+	const scrollEl = document.getElementById("npLyricsScroll");
+	if (!scrollEl) return;
+	let activeEl = null;
+	scrollEl.querySelectorAll("[data-lyric-idx]").forEach((el) => {
+		const idx = Number(el.dataset.lyricIdx);
+		const isActive = idx === nextIdx;
+		const isPast = nextIdx >= 0 && idx < nextIdx;
+		el.classList.toggle("active", isActive);
+		el.classList.toggle("past", isPast);
+		if (isActive) activeEl = el;
+	});
+
+	if (activeEl && !state.lyricsUserScrolling) {
+		activeEl.scrollIntoView({ behavior: "smooth", block: "center" });
+	}
+}
+
+document.getElementById("npLyricsScroll")?.addEventListener(
+	"wheel",
+	() => {
+		state.lyricsUserScrolling = true;
+		clearTimeout(lyricsScrollResumeTimer);
+		lyricsScrollResumeTimer = setTimeout(() => {
+			state.lyricsUserScrolling = false;
+		}, 4000);
+	},
+	{ passive: true },
+);
+document.getElementById("npLyricsScroll")?.addEventListener(
+	"touchstart",
+	() => {
+		state.lyricsUserScrolling = true;
+		clearTimeout(lyricsScrollResumeTimer);
+		lyricsScrollResumeTimer = setTimeout(() => {
+			state.lyricsUserScrolling = false;
+		}, 4000);
+	},
+	{ passive: true },
+);
+
+document
+	.getElementById("npLyricsBtn")
+	?.addEventListener("click", () => setLyricsMode(true));
+document
+	.getElementById("npLyricsToggleOffBtn")
+	?.addEventListener("click", () => setLyricsMode(false));
+document
+	.getElementById("npLyricsCollapseBtn")
+	?.addEventListener("click", () => {
+		setLyricsMode(false);
+		document.getElementById("nowPlayingModal")?.classList.add("hidden");
+	});
+document
+	.getElementById("npLyricsFavBtn")
+	?.addEventListener("click", () => toggleFavorite(state.currentTrack));
+document
+	.getElementById("npLyricsPlayPauseBtn")
+	?.addEventListener("click", togglePlayPause);
+document
+	.getElementById("npLyricsPrevBtn")
+	?.addEventListener("click", () => playNext(-1));
+document
+	.getElementById("npLyricsNextBtn")
+	?.addEventListener("click", () => playNext(1));
+document
+	.getElementById("npLyricsSeekSlider")
+	?.addEventListener("input", (e) => {
+		const el = activeMediaElement();
+		const dur = el.duration || 0;
+		if (dur > 0) el.currentTime = (Number(e.target.value) / 100) * dur;
+	});
+document
+	.getElementById("npAddToPlaylistBtn")
+	?.addEventListener("click", () => openAddToPlaylistModal(state.currentTrack));
+document
+	.getElementById("npLyricsAddPlBtn")
+	?.addEventListener("click", () => openAddToPlaylistModal(state.currentTrack));
 
 document.getElementById("npChapterToggle").addEventListener("click", () => {
 	const section = document.getElementById("npChaptersSection");

@@ -13,6 +13,7 @@ cookies.txt
 # Heavy builds & dependencies
 *.apk
 node_modules/
+.expo/
 .venv/
 __pycache__/
 

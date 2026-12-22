@@ -17,6 +17,7 @@
 		"docker:build": "docker-compose build",
 		"docker:up": "docker-compose up -d",
 		"docker:down": "docker-compose down",
+		"db:dump": "node scripts/dump-db.js",
 		"install:all": "npm install && cd server && npm install && cd ../mobile && npm install"
 	},
 	"devDependencies": {

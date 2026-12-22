@@ -96,29 +96,65 @@ function readAscii(bytes, start, length) {
 	return out;
 }
 
+function normalizeMetaText(str) {
+	return String(str || "")
+		.replace(/\0/g, "")
+		.replace(/\uFEFF/g, "")
+		.normalize("NFC")
+		.trim();
+}
+
+function decodeWindows1252(bytes) {
+	try {
+		if (typeof TextDecoder !== "undefined") {
+			return new TextDecoder("windows-1252").decode(bytes);
+		}
+	} catch {}
+	let latin = "";
+	for (let i = 0; i < bytes.length; i++) {
+		if (bytes[i] === 0) continue;
+		latin += String.fromCharCode(bytes[i]);
+	}
+	return latin;
+}
+
+function decodeUtf16Bytes(bytes, bigEndian) {
+	try {
+		if (typeof TextDecoder !== "undefined") {
+			return new TextDecoder(bigEndian ? "utf-16be" : "utf-16le").decode(bytes);
+		}
+	} catch {}
+	let out = "";
+	for (let i = 0; i + 1 < bytes.length; i += 2) {
+		const code = bigEndian
+			? (bytes[i] << 8) | bytes[i + 1]
+			: bytes[i] | (bytes[i + 1] << 8);
+		if (code !== 0) out += String.fromCharCode(code);
+	}
+	return out;
+}
+
 function decodeTextFrame(bytes, start, length) {
 	if (length <= 1 || start + length > bytes.length) return "";
 	const encoding = bytes[start];
 	const payload = bytes.subarray(start + 1, start + length);
 
-	try {
-		if (encoding === 0 || encoding === 3) {
-			if (typeof TextDecoder !== "undefined") {
-				return new TextDecoder("utf-8")
-					.decode(payload)
-					.replace(/\0/g, "")
-					.trim();
-			}
-			return readAscii(payload, 0, payload.length).trim();
+	if (encoding === 1) {
+		if (payload.length >= 2 && payload[0] === 0xfe && payload[1] === 0xff) {
+			return normalizeMetaText(decodeUtf16Bytes(payload.subarray(2), true));
 		}
-		if (encoding === 1 || encoding === 2) {
-			if (typeof TextDecoder !== "undefined") {
-				const dec = new TextDecoder(encoding === 2 ? "utf-16be" : "utf-16");
-				return dec.decode(payload).replace(/\0/g, "").trim();
-			}
+		if (payload.length >= 2 && payload[0] === 0xff && payload[1] === 0xfe) {
+			return normalizeMetaText(decodeUtf16Bytes(payload.subarray(2), false));
 		}
-	} catch {}
-	return readAscii(payload, 0, payload.length).replace(/\0/g, "").trim();
+		const isBe =
+			payload.length >= 2 && payload[0] === 0x00 && payload[1] !== 0x00;
+		return normalizeMetaText(decodeUtf16Bytes(payload, isBe));
+	}
+	if (encoding === 2) {
+		return normalizeMetaText(decodeUtf16Bytes(payload, true));
+	}
+	// encoding === 0 (ISO-8859-1 / Windows-1252) or encoding === 3 (UTF-8)
+	return decodeUtf8OrLatin1(payload, 0, payload.length);
 }
 
 function readSynchsafeInt32(bytes, offset) {
@@ -145,21 +181,23 @@ function readUInt64BE(bytes, offset) {
 
 function decodeUtf8OrLatin1(bytes, start, end) {
 	const sub = bytes.subarray(start, end);
-	let str = "";
+	let hasNonAscii = false;
+	for (let i = 0; i < sub.length; i++) {
+		if (sub[i] >= 0x80) {
+			hasNonAscii = true;
+			break;
+		}
+	}
+	if (!hasNonAscii) {
+		return normalizeMetaText(readAscii(sub, 0, sub.length));
+	}
 	try {
 		if (typeof TextDecoder !== "undefined") {
-			str = new TextDecoder("utf-8").decode(sub).replace(/\0/g, "").trim();
+			const strictUtf8 = new TextDecoder("utf-8", { fatal: true }).decode(sub);
+			return normalizeMetaText(strictUtf8);
 		}
 	} catch {}
-	if (!str || str.includes("\ufffd")) {
-		let latin = "";
-		for (let i = 0; i < sub.length; i++) {
-			if (sub[i] === 0) break;
-			latin += String.fromCharCode(sub[i]);
-		}
-		return latin.trim();
-	}
-	return str;
+	return normalizeMetaText(decodeWindows1252(sub));
 }
 
 function findAsciiBox(bytes, tag4, startOffset = 0) {
@@ -551,25 +589,17 @@ function parseMP4Atoms(bytes) {
 					if (readAscii(bytes, i + 8, 4) === "data") {
 						const dataSize = readUInt32BE(bytes, i + 4);
 						const textLen = Math.max(0, dataSize - 16);
-						const textBytes = bytes.subarray(i + 20, i + 20 + textLen);
-						try {
-							const text =
-								typeof TextDecoder !== "undefined"
-									? new TextDecoder("utf-8").decode(textBytes).trim()
-									: readAscii(textBytes, 0, textBytes.length).trim();
-							if (text) {
-								if (fourCC === "sonm" && !meta.title) meta.title = text;
-								if (
-									(fourCC === "aART" ||
-										fourCC === "soar" ||
-										fourCC === "soaa") &&
-									!meta.artist
-								) {
-									meta.artist = text;
-								}
-								if (fourCC === "soal" && !meta.album) meta.album = text;
+						const text = decodeUtf8OrLatin1(bytes, i + 20, i + 20 + textLen);
+						if (text) {
+							if (fourCC === "sonm" && !meta.title) meta.title = text;
+							if (
+								(fourCC === "aART" || fourCC === "soar" || fourCC === "soaa") &&
+								!meta.artist
+							) {
+								meta.artist = text;
 							}
-						} catch {}
+							if (fourCC === "soal" && !meta.album) meta.album = text;
+						}
 					}
 				}
 			}
@@ -584,15 +614,7 @@ function parseMP4Atoms(bytes) {
 					if (dataMarker === "data") {
 						const dataSize = readUInt32BE(bytes, i + 4);
 						const textLen = Math.max(0, dataSize - 16);
-						const textBytes = bytes.subarray(i + 20, i + 20 + textLen);
-						let text = "";
-						try {
-							if (typeof TextDecoder !== "undefined") {
-								text = new TextDecoder("utf-8").decode(textBytes).trim();
-							} else {
-								text = readAscii(textBytes, 0, textBytes.length).trim();
-							}
-						} catch {}
+						const text = decodeUtf8OrLatin1(bytes, i + 20, i + 20 + textLen);
 						if (text) {
 							if (tag === "nam" && !meta.title) meta.title = text;
 							if (tag === "ART" && !meta.artist) meta.artist = text;

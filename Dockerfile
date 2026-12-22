@@ -21,6 +21,9 @@ COPY server/server.js ./server.js
 # Copy public directory
 COPY server/public ./public
 
+# Copy initial DB seed dump (restored automatically when DB is empty)
+COPY db ./db
+
 # Create web and media directories
 RUN mkdir -p web media
 
